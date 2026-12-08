@@ -2087,6 +2087,19 @@ async def get_case_detail(case_id: str) -> dict[str, Any]:
     }
 
 
+def _sync_dossier_mermaid(dossier_md: str, mermaid_graph: str) -> str:
+    """Replace the embedded mermaid block in a saved dossier with the latest triaged graph."""
+    if not dossier_md or "```mermaid" not in dossier_md:
+        return dossier_md
+    return re.sub(
+        r"```mermaid\n.*?\n```",
+        lambda _: f"```mermaid\n{mermaid_graph}\n```",
+        dossier_md,
+        count=1,
+        flags=re.S,
+    )
+
+
 @app.post("/case/{case_id}/triage", dependencies=[Depends(require_bearer)])
 async def triage_case(case_id: str, req: CaseTriageRequest) -> dict[str, Any]:
     cid = case_id.strip()
@@ -2170,6 +2183,15 @@ async def triage_case(case_id: str, req: CaseTriageRequest) -> dict[str, Any]:
         )
         conn.commit()
 
+    # Keep the saved dossier's embedded Mermaid graph in sync with latest triage verdicts
+    g_fresh = await graph_get_case(cid)
+    with sqlite3.connect(CACHE_DB_PATH) as conn:
+        drow = conn.execute("SELECT dossier_markdown FROM cases WHERE case_id = ?", (cid,)).fetchone()
+        if drow and drow[0]:
+            synced_md = _sync_dossier_mermaid(drow[0], g_fresh.get("mermaid", "flowchart LR"))
+            conn.execute("UPDATE cases SET dossier_markdown = ? WHERE case_id = ?", (synced_md, cid))
+            conn.commit()
+
     detail = await get_case_detail(cid)
     return {
         "ok": True,
@@ -2235,9 +2257,13 @@ async def deepen_case(case_id: str, req: CaseDeepenRequest) -> dict[str, Any]:
                     continue
                 gh = await _fetch_github_user_profile(client, handle)
                 if gh.get("found"):
-                    repos_str = ", ".join(r["name"] for r in (gh.get("original_repos") or [])[:6]) or "None"
+                    repo_links = ", ".join(
+                        f"[{r['name']}]({r['url']})" for r in (gh.get("original_repos") or [])[:8]
+                    ) or "None"
                     findings_md.append(
-                        f"- **GitHub Profile (`@{handle}`):** public_repos={gh.get('public_repos', 0)}, original_repos=`{repos_str}`, bio=`{str(gh.get('bio') or 'N/A')[:120]}`"
+                        f"### Handle `@{handle}` — GitHub Profile\n"
+                        f"- **Public Repos:** {gh.get('public_repos', 0)} | **Bio:** `{str(gh.get('bio') or 'N/A')[:140]}`\n"
+                        f"- **Original Repos:** {repo_links}"
                     )
                     blog = str(gh.get("blog") or "").strip()
                     if blog:
@@ -2249,9 +2275,12 @@ async def deepen_case(case_id: str, req: CaseDeepenRequest) -> dict[str, Any]:
                         new_discoveries.append(("Handle", f"@{tw}", "github_twitter", f"github:{handle}"))
                 try:
                     mh = await person_handles(HandlesRequest(username=handle, top_sites=req.maigret_top_sites))
+                    profs = mh.get("claimed_profiles") or []
                     findings_md.append(
-                        f"- **Expanded Maigret (`@{handle}`, top {req.maigret_top_sites}):** {mh.get('claimed_count', 0)} claimed hit(s) (unverified until corroborated)."
+                        f"### Handle `@{handle}` — Expanded Maigret (top {req.maigret_top_sites}: {mh.get('claimed_count', 0)} claimed, unverified)"
                     )
+                    for p in profs[:15]:
+                        findings_md.append(f"- **{p.get('site')}:** {p.get('url')}")
                 except Exception:
                     pass
 
@@ -2261,8 +2290,12 @@ async def deepen_case(case_id: str, req: CaseDeepenRequest) -> dict[str, Any]:
                     continue
                 try:
                     dr = await domain_passive(DomainRequest(domain=dom, use_subfinder=req.run_subfinder, skip_cache=req.run_subfinder))
+                    subs = dr.get("subdomains") or []
+                    dns_r = dr.get("dns") or {}
                     findings_md.append(
-                        f"- **Deep Domain (`{dom}`):** subdomains={dr.get('subdomains_count', 0)}, A=`{', '.join((dr.get('dns') or {}).get('A') or []) or 'None'}`"
+                        f"### Domain `{dom}` — Deep Passive Recon\n"
+                        f"- **A Records:** `{', '.join(dns_r.get('A') or []) or 'None'}` | **MX:** `{', '.join(dns_r.get('MX') or []) or 'None'}`\n"
+                        f"- **Subdomains ({dr.get('subdomains_count', 0)} total):** `{', '.join(subs[:20]) or 'None'}`"
                     )
                 except Exception:
                     pass
@@ -2284,7 +2317,9 @@ async def deepen_case(case_id: str, req: CaseDeepenRequest) -> dict[str, Any]:
                     grav = er.get("gravatar") or {}
                     holehe = er.get("holehe_registered_sites") or []
                     findings_md.append(
-                        f"- **Deep Email (`{em}`):** Gravatar={'Found' if grav.get('found') else 'None'}, Holehe={', '.join(holehe[:10]) or 'None'}"
+                        f"### Email `{em}` — Deep Footprint\n"
+                        f"- **Gravatar:** {'Found (' + str(grav.get('displayName') or grav.get('preferredUsername') or grav.get('profileUrl')) + ')' if grav.get('found') else 'None'}\n"
+                        f"- **Holehe Registrations:** {', '.join(holehe[:15]) or 'None'}"
                     )
                     if grav.get("preferredUsername") and RE_HANDLE.match(str(grav["preferredUsername"])):
                         new_discoveries.append(("Handle", f"@{grav['preferredUsername']}", "gravatar_handle", f"email:{em}"))
@@ -2364,7 +2399,12 @@ async def deepen_case(case_id: str, req: CaseDeepenRequest) -> dict[str, Any]:
                     (cid, root_id, new_id, drel[:48], dsrc[:120], now_iso),
                 )
 
-        updated_dossier = ((case_row[2] if case_row else "") + "\n" + "\n".join(findings_md)).strip() + "\n"
+        conn.commit()
+
+    g_fresh = await graph_get_case(cid)
+    base_md = _sync_dossier_mermaid(case_row[2] if case_row else "", g_fresh.get("mermaid", "flowchart LR"))
+    updated_dossier = (base_md + "\n" + "\n".join(findings_md)).strip() + "\n"
+    with sqlite3.connect(CACHE_DB_PATH) as conn:
         conn.execute(
             """
             INSERT INTO cases (case_id, target_title, created_at, updated_at, wave_count, dossier_markdown)

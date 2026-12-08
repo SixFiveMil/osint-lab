@@ -180,6 +180,7 @@
             <label class="checkbox-label"><input type="checkbox" id="optSubfinder" checked /> Subfinder</label>
             <label class="checkbox-label"><input type="checkbox" id="optBbot" /> BBOT Passive</label>
             <label class="checkbox-label"><input type="checkbox" id="optArchive" /> Archive URLs</label>
+            <label class="checkbox-label"><input type="checkbox" id="optRerun" /> Re-run Confirmed</label>
             <button id="deepenBtn">Run Deeper Pass</button>
           </div>
         </div>
@@ -475,20 +476,30 @@
 
     document.getElementById("deepenBtn").addEventListener("click", async () => {
       if (!currentCaseId) return;
+      const btn = document.getElementById("deepenBtn");
+      btn.disabled = true;
+      btn.textContent = "Running Deeper Pass...";
       try {
-        setStatus("Running deeper passive pass on confirmed entities...");
+        setStatus("Running deeper passive pass on confirmed entities (this may take 20-60s)...");
         const resp = await api(`/case/${encodeURIComponent(currentCaseId)}/deepen`, "POST", {
           run_subfinder: document.getElementById("optSubfinder").checked,
           run_bbot: document.getElementById("optBbot").checked,
           archive_urls: document.getElementById("optArchive").checked,
+          include_already_deepened: document.getElementById("optRerun").checked,
         });
         renderCaseDetail(resp.case);
+        await loadCases();
+        const dossierPre = document.getElementById("dossierPre");
+        dossierPre.scrollTop = dossierPre.scrollHeight;
         setStatus(
           resp.message ||
-          `Wave ${resp.wave} complete: deepened ${resp.deepened_count} entity(s), found ${resp.new_unverified_entities} new lead(s).`
+          `Wave ${resp.wave} complete: deepened ${resp.deepened_count} entity(s), found ${resp.new_unverified_entities} new lead(s). Scrolled dossier to Wave ${resp.wave}.`
         );
       } catch (err) {
         setStatus("Error: " + err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Run Deeper Pass";
       }
     });
 
