@@ -128,6 +128,24 @@ async def osint_email_footprint(email: str, run_holehe: bool = True) -> dict[str
 
 
 @mcp.tool()
+async def osint_phone_lookup(phone: str, default_region: str = "US") -> dict[str, Any]:
+    """Passive phone number intelligence: E.164/line-type/carrier/region parsing + SearXNG public mention dorks."""
+    return await _post("/person/phone", {"phone": phone, "default_region": default_region}, timeout=45.0)
+
+
+@mcp.tool()
+async def osint_address_lookup(address: str) -> dict[str, Any]:
+    """Passive address intelligence: OSM Nominatim, U.S. Census county/FIPS, virtual-office flags, and co-located LLC search."""
+    return await _post("/location/address", {"address": address}, timeout=45.0)
+
+
+@mcp.tool()
+async def osint_ip_intel(ip: str) -> dict[str, Any]:
+    """Passive global IP/ASN intelligence: Shodan InternetDB, ARIN RDAP, and RIPEstat BGP prefix/ASN."""
+    return await _post("/infra/ip", {"ip": ip}, timeout=45.0)
+
+
+@mcp.tool()
 async def osint_dork_search(query: str, max_results: int = 8) -> dict[str, Any]:
     """Run a targeted search query via the bundled private SearXNG instance."""
     return await _post("/dork", {"query": query, "max_results": max_results}, timeout=45.0)

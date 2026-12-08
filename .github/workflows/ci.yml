@@ -26,7 +26,7 @@ jobs:
       - name: Install test dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install fastapi httpx dnspython pydantic python-dotenv PyYAML pytest ruff mcp
+          pip install fastapi httpx dnspython pydantic python-dotenv PyYAML phonenumbers pytest ruff mcp
 
       - name: Bytecode compile check
         run: python -m py_compile app/server.py app/investigator.py app/sync_bbot_secrets.py mcp/osint_mcp_server.py tests/test_core.py

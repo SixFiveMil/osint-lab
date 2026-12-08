@@ -35,9 +35,13 @@ from urllib.parse import urljoin, urlparse
 
 import dns.resolver
 import httpx
+import phonenumbers
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse
+from phonenumbers import carrier as pn_carrier
+from phonenumbers import geocoder as pn_geocoder
+from phonenumbers import timezone as pn_timezone
 from pydantic import BaseModel, Field
 
 try:
@@ -51,7 +55,7 @@ if Path(_ENV_FILE).is_file():
 else:
     load_dotenv()
 
-APP_VERSION = "2.3.0"
+APP_VERSION = "2.4.0"
 OSINT_LAB_TOKEN = os.environ.get("OSINT_LAB_TOKEN", "").strip()
 COURTLISTENER_TOKEN = os.environ.get("COURTLISTENER_TOKEN", "").strip()
 OTX_API_KEY = os.environ.get("OTX_API_KEY", "").strip()
@@ -1931,8 +1935,328 @@ async def run_investigation(req: InvestigateRequest) -> dict[str, Any]:
 # HITL Case Triage & Deeper-Wave Workbench (v2.3)
 # ---------------------------------------------------------------------------
 VALID_TRIAGE_STATUSES = frozenset({"unverified", "confirmed", "rejected"})
-VALID_ENTITY_TYPES = frozenset({"Person", "Company", "Domain", "Email", "Handle", "Profile", "License", "URL", "IP"})
-VALID_LINK_RELATIONS = frozenset({"same_person_as", "corroborates", "controls", "affiliated_with", "uses_email", "claimed_profile", "analyst_link"})
+VALID_ENTITY_TYPES = frozenset(
+    {"Person", "Company", "Domain", "Email", "Handle", "Profile", "License", "URL", "IP", "ASN", "Phone", "Address"}
+)
+VALID_LINK_RELATIONS = frozenset(
+    {"same_person_as", "corroborates", "controls", "affiliated_with", "uses_email", "claimed_profile", "analyst_link"}
+)
+
+VIRTUAL_OFFICE_HINTS = (
+    "ups store",
+    "the ups store",
+    "regus",
+    "wework",
+    "postnet",
+    "mail boxes etc",
+    "pak mail",
+    "postalannex",
+    "registered agents",
+    "northwest registered",
+    "incfile",
+    "legalzoom",
+    "p.o. box",
+    "po box",
+    "pmb ",
+    "virtual office",
+    "coworking",
+    "executive suites",
+)
+
+PHONE_TYPE_NAMES = {
+    phonenumbers.PhoneNumberType.FIXED_LINE: "FIXED_LINE",
+    phonenumbers.PhoneNumberType.MOBILE: "MOBILE",
+    phonenumbers.PhoneNumberType.FIXED_LINE_OR_MOBILE: "FIXED_LINE_OR_MOBILE",
+    phonenumbers.PhoneNumberType.TOLL_FREE: "TOLL_FREE",
+    phonenumbers.PhoneNumberType.PREMIUM_RATE: "PREMIUM_RATE",
+    phonenumbers.PhoneNumberType.SHARED_COST: "SHARED_COST",
+    phonenumbers.PhoneNumberType.VOIP: "VOIP",
+    phonenumbers.PhoneNumberType.PERSONAL_NUMBER: "PERSONAL_NUMBER",
+    phonenumbers.PhoneNumberType.PAGER: "PAGER",
+    phonenumbers.PhoneNumberType.UAN: "UAN",
+    phonenumbers.PhoneNumberType.VOICEMAIL: "VOICEMAIL",
+}
+
+RE_CORP_CO = re.compile(
+    r"\b([A-Z][A-Za-z0-9&'.-]{1,28}(?:\s+[A-Z][A-Za-z0-9&'.-]{1,28}){0,3},?\s+(?:LLC|Inc\.?|Corp\.?|LLP|LP))\b"
+)
+
+
+def _detect_virtual_office(text: str) -> list[str]:
+    low = text.lower()
+    return [h for h in VIRTUAL_OFFICE_HINTS if h in low]
+
+
+class PhoneRequest(BaseModel):
+    phone: str = Field(..., min_length=7, max_length=32)
+    default_region: str = Field(default="US", min_length=2, max_length=2)
+    skip_cache: bool = False
+
+
+class AddressRequest(BaseModel):
+    address: str = Field(..., min_length=5, max_length=240)
+    skip_cache: bool = False
+
+
+class IpRequest(BaseModel):
+    ip: str = Field(..., min_length=3, max_length=45)
+    skip_cache: bool = False
+
+
+@app.post("/person/phone", dependencies=[Depends(require_bearer)])
+async def person_phone(req: PhoneRequest) -> dict[str, Any]:
+    raw_phone = RE_CTRL.sub("", req.phone).strip()
+    region = req.default_region.upper().strip()
+    try:
+        parsed = phonenumbers.parse(raw_phone, region)
+    except phonenumbers.NumberParseException as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid phone number: {exc}") from exc
+
+    if not phonenumbers.is_possible_number(parsed):
+        raise HTTPException(status_code=400, detail="Phone number is not a possible valid number.")
+
+    e164 = phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.E164)
+    national = phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.NATIONAL)
+    intl = phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.INTERNATIONAL)
+    digits = re.sub(r"\D", "", national)
+
+    ckey = f"phone:{e164}"
+    if not req.skip_cache:
+        cached = cache_get(ckey)
+        if cached:
+            return cached
+
+    variants = [f'"{national}"', f'"{e164}"']
+    if len(digits) == 10:
+        dashed = f"{digits[:3]}-{digits[3:6]}-{digits[6:]}"
+        dotted = f"{digits[:3]}.{digits[3:6]}.{digits[6:]}"
+        variants = [f'"{dashed}"', f'"{national}"', f'"{dotted}"']
+    dork_q = " OR ".join(dict.fromkeys(variants))
+
+    async with httpx.AsyncClient(follow_redirects=True) as client:
+        web_hits = await _query_searxng(client, dork_q, max_results=8)
+
+    co_corps: list[str] = []
+    seen_co: set[str] = set()
+    for h in web_hits:
+        for chunk in (str(h.get("title", "")), str(h.get("snippet", ""))):
+            for m in RE_CORP_CO.finditer(chunk):
+                c = m.group(1).strip().rstrip(".,")
+                if c.lower() not in seen_co and len(c) >= 5:
+                    seen_co.add(c.lower())
+                    co_corps.append(c)
+
+    ntype = phonenumbers.number_type(parsed)
+    result = sanitize_value(
+        {
+            "ok": True,
+            "cached": False,
+            "untrusted_data_notice": UNTRUSTED_NOTICE,
+            "input": raw_phone,
+            "e164": e164,
+            "national": national,
+            "international": intl,
+            "valid": phonenumbers.is_valid_number(parsed),
+            "country_code": parsed.country_code,
+            "region_code": phonenumbers.region_code_for_number(parsed) or "",
+            "location": pn_geocoder.description_for_number(parsed, "en") or "",
+            "carrier": pn_carrier.name_for_number(parsed, "en") or "",
+            "timezones": list(pn_timezone.time_zones_for_number(parsed)),
+            "line_type": PHONE_TYPE_NAMES.get(ntype, "UNKNOWN"),
+            "dork_query": dork_q,
+            "web_mentions": web_hits,
+            "associated_companies": co_corps[:8],
+        }
+    )
+    cache_set(ckey, result)
+    return result
+
+
+@app.post("/location/address", dependencies=[Depends(require_bearer)])
+async def location_address(req: AddressRequest) -> dict[str, Any]:
+    addr = RE_CTRL.sub("", req.address).strip()
+    if len(addr) < 5:
+        raise HTTPException(status_code=400, detail="Address is too short.")
+
+    ckey = f"address:{addr.lower()}"
+    if not req.skip_cache:
+        cached = cache_get(ckey)
+        if cached:
+            return cached
+
+    nominatim_hit: dict[str, Any] = {}
+    census_hit: dict[str, Any] = {}
+
+    async with httpx.AsyncClient(follow_redirects=True) as client:
+        # 1. OpenStreetMap Nominatim (free, keyless)
+        async def _nom():
+            try:
+                data = await _http_get_json(
+                    client,
+                    "https://nominatim.openstreetmap.org/search",
+                    params={"q": addr, "format": "jsonv2", "addressdetails": 1, "limit": 2},
+                    timeout=12.0,
+                )
+                if isinstance(data, list) and data:
+                    top = data[0]
+                    return {
+                        "display_name": top.get("display_name", ""),
+                        "lat": top.get("lat"),
+                        "lon": top.get("lon"),
+                        "category": top.get("category", ""),
+                        "type": top.get("type", ""),
+                        "address": top.get("address") or {},
+                    }
+            except Exception:
+                pass
+            return {}
+
+        # 2. U.S. Census Geocoder (free, keyless -> County + State FIPS)
+        async def _census():
+            try:
+                data = await _http_get_json(
+                    client,
+                    "https://geocoding.geo.census.gov/geocoder/geographies/onelineaddress",
+                    params={
+                        "address": addr,
+                        "benchmark": "Public_AR_Current",
+                        "vintage": "Current_Current",
+                        "format": "json",
+                    },
+                    timeout=15.0,
+                )
+                matches = ((data or {}).get("result") or {}).get("addressMatches") or []
+                if matches:
+                    m0 = matches[0]
+                    geos = m0.get("geographies") or {}
+                    counties = geos.get("Counties") or []
+                    states = geos.get("States") or []
+                    return {
+                        "matched_address": m0.get("matchedAddress", ""),
+                        "county": counties[0].get("NAME", "") if counties else "",
+                        "county_fips": counties[0].get("GEOID", "") if counties else "",
+                        "state": states[0].get("NAME", "") if states else "",
+                        "state_abbr": states[0].get("STUSAB", "") if states else "",
+                    }
+            except Exception:
+                pass
+            return {}
+
+        # 3. SearXNG co-located entity dork
+        dork_q = f'"{addr}" (LLC OR Inc OR Corp OR registered OR suite OR office)'
+        nominatim_hit, census_hit, web_hits = await asyncio.gather(
+            _nom(),
+            _census(),
+            _query_searxng(client, dork_q, max_results=8),
+        )
+
+    hint_corpus = " ".join(
+        [
+            addr,
+            str(nominatim_hit.get("display_name", "")),
+            " ".join(f"{h.get('title', '')} {h.get('snippet', '')}" for h in web_hits[:5]),
+        ]
+    )
+    vo_flags = _detect_virtual_office(hint_corpus)
+
+    colocated: list[str] = []
+    seen_co: set[str] = set()
+    for h in web_hits:
+        for chunk in (str(h.get("title", "")), str(h.get("snippet", ""))):
+            for m in RE_CORP_CO.finditer(chunk):
+                c = m.group(1).strip().rstrip(".,")
+                if c.lower() not in seen_co and len(c) >= 5:
+                    seen_co.add(c.lower())
+                    colocated.append(c)
+
+    result = sanitize_value(
+        {
+            "ok": True,
+            "cached": False,
+            "untrusted_data_notice": UNTRUSTED_NOTICE,
+            "input": addr,
+            "nominatim": nominatim_hit,
+            "us_census": census_hit,
+            "virtual_office_indicators": vo_flags,
+            "likely_virtual_or_commercial_mail": bool(vo_flags),
+            "colocated_entities": colocated[:10],
+            "web_mentions": web_hits,
+        }
+    )
+    cache_set(ckey, result)
+    return result
+
+
+@app.post("/infra/ip", dependencies=[Depends(require_bearer)])
+async def infra_ip(req: IpRequest) -> dict[str, Any]:
+    raw_ip = req.ip.strip()
+    try:
+        ip_obj = ipaddress.ip_address(raw_ip)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid IP address: {exc}") from exc
+
+    if not _is_global_ip(str(ip_obj)):
+        raise HTTPException(status_code=400, detail=f"Blocked non-global IP address: {ip_obj}")
+
+    ip_str = str(ip_obj)
+    ckey = f"ip:{ip_str}"
+    if not req.skip_cache:
+        cached = cache_get(ckey)
+        if cached:
+            return cached
+
+    async with httpx.AsyncClient(follow_redirects=True) as client:
+        async def _rdap_ip():
+            try:
+                data = await _http_get_json(client, f"https://rdap.arin.net/registry/ip/{ip_str}", timeout=12.0)
+                return {
+                    "name": data.get("name", ""),
+                    "handle": data.get("handle", ""),
+                    "start_address": data.get("startAddress", ""),
+                    "end_address": data.get("endAddress", ""),
+                    "country": data.get("country", ""),
+                    "type": data.get("type", ""),
+                }
+            except Exception:
+                return {}
+
+        async def _ripestat():
+            try:
+                data = await _http_get_json(
+                    client,
+                    "https://stat.ripe.net/data/prefix-overview/data.json",
+                    params={"resource": ip_str},
+                    timeout=12.0,
+                )
+                d = (data or {}).get("data") or {}
+                asns = [
+                    {"asn": f"AS{a.get('asn')}", "holder": a.get("holder", "")}
+                    for a in (d.get("asns") or [])[:5]
+                    if isinstance(a, dict) and a.get("asn")
+                ]
+                return {"prefix": d.get("resource", ""), "announced": d.get("announced"), "asns": asns}
+            except Exception:
+                return {}
+
+        idb, rdap_info, bgp_info = await asyncio.gather(
+            _fetch_internetdb(client, ip_str),
+            _rdap_ip(),
+            _ripestat(),
+        )
+
+    result = sanitize_value(
+        {
+            "ok": True,
+            "cached": False,
+            "untrusted_data_notice": UNTRUSTED_NOTICE,
+            "ip": ip_str,
+            "shodan_internetdb": idb,
+            "rdap": rdap_info,
+            "ripestat_bgp": bgp_info,
+        }
+    )
+    cache_set(ckey, result)
+    return result
 
 
 class TriageUpdateItem(BaseModel):
@@ -2500,6 +2824,53 @@ async def deepen_case(case_id: str, req: CaseDeepenRequest) -> dict[str, Any]:
                         )
                     except Exception:
                         pass
+
+            elif etype == "Phone":
+                try:
+                    pr = await person_phone(PhoneRequest(phone=val))
+                    findings_md.append(
+                        f"### Phone `{pr.get('e164', val)}` — Passive Lookup\n"
+                        f"- **Line Type:** `{pr.get('line_type', 'UNKNOWN')}` | **Region:** `{pr.get('location') or pr.get('region_code') or 'N/A'}` | **Carrier:** `{pr.get('carrier') or 'N/A'}`\n"
+                        f"- **Public Web Mentions:** {len(pr.get('web_mentions') or [])} hit(s)"
+                    )
+                    for co in (pr.get("associated_companies") or [])[:4]:
+                        new_discoveries.append((eid, "Company", co, "phone_mention", f"phone:{pr.get('e164', val)}"))
+                except Exception:
+                    pass
+
+            elif etype == "Address":
+                try:
+                    ar = await location_address(AddressRequest(address=val))
+                    cen = ar.get("us_census") or {}
+                    vo = ar.get("virtual_office_indicators") or []
+                    findings_md.append(
+                        f"### Address `{val}` — Passive Location Intel\n"
+                        f"- **Jurisdiction (U.S. Census):** County=`{cen.get('county') or 'N/A'}`, State=`{cen.get('state_abbr') or 'N/A'}` (FIPS `{cen.get('county_fips') or 'N/A'}`)\n"
+                        f"- **Virtual Office / Mailbox Indicators:** `{', '.join(vo) or 'None detected'}`\n"
+                        f"- **Co-Located Entities Found:** `{', '.join((ar.get('colocated_entities') or [])[:6]) or 'None'}`"
+                    )
+                    for co in (ar.get("colocated_entities") or [])[:5]:
+                        new_discoveries.append((eid, "Company", co, "colocated_at", "address_lookup"))
+                except Exception:
+                    pass
+
+            elif etype == "IP":
+                try:
+                    ir = await infra_ip(IpRequest(ip=val))
+                    idb = ir.get("shodan_internetdb") or {}
+                    bgp = ir.get("ripestat_bgp") or {}
+                    asns = bgp.get("asns") or []
+                    asn_str = ", ".join(f"{a.get('asn')} ({a.get('holder')})" for a in asns[:2]) or "N/A"
+                    findings_md.append(
+                        f"### IP `{ir.get('ip', val)}` — Passive Infrastructure Intel\n"
+                        f"- **BGP / ASN:** `{asn_str}` | **Prefix:** `{bgp.get('prefix') or 'N/A'}`\n"
+                        f"- **Shodan InternetDB:** ports=`{idb.get('ports', [])}`, vulns=`{len(idb.get('vulns') or [])}`, hostnames=`{', '.join((idb.get('hostnames') or [])[:5]) or 'None'}`"
+                    )
+                    for a in asns[:2]:
+                        if a.get("asn"):
+                            new_discoveries.append((eid, "ASN", f"{a['asn']} ({a.get('holder', '')})".strip(), "announced_by", f"ip:{val}"))
+                except Exception:
+                    pass
 
     added_new = 0
     with sqlite3.connect(CACHE_DB_PATH) as conn:
