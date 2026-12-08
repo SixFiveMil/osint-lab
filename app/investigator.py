@@ -48,9 +48,24 @@ RE_SOCIAL_HANDLE = [
     re.compile(r"https?://(?:www\.)?(?:twitter|x)\.com/([A-Za-z0-9_]{2,30})/?(?:\?|$)", re.I),
     re.compile(r"https?://(?:www\.)?tiktok\.com/@([A-Za-z0-9._]{2,30})/?(?:\?|$)", re.I),
     re.compile(r"https?://(?:www\.)?youtube\.com/@([A-Za-z0-9._-]{2,40})/?(?:\?|$)", re.I),
+    re.compile(r"https?://(?:www\.)?medium\.com/@([A-Za-z0-9._-]{2,40})(?:/|\?|$)", re.I),
+    re.compile(r"https?://(?:www\.)?bsky\.app/profile/([A-Za-z0-9.-]{3,60})/?(?:\?|$)", re.I),
 ]
+LOGIN_WALLED_PROFILE_HOSTS = frozenset(
+    {
+        "facebook.com", "instagram.com", "linkedin.com", "twitter.com", "x.com",
+        "tiktok.com", "threads.com", "threads.net", "snapchat.com", "discord.com",
+        "twitchtracker.com", "bit.ly",
+    }
+)
+RE_URL_IN_TEXT = re.compile(r"https?://[A-Za-z0-9.-]+\.[A-Za-z]{2,15}(?:/[^\s\"'<>)\]]*)?", re.I)
 BAD_HANDLES = frozenset(
-    {"p", "reel", "reels", "explore", "stories", "watch", "channel", "c", "user", "users", "posts", "share", "intent", "search", "about", "team", "home", "login", "signup", "company", "in", "pub", "orgs", "topics", "features", "pricing"}
+    {
+        "p", "reel", "reels", "explore", "stories", "watch", "channel", "c", "user", "users",
+        "posts", "share", "intent", "search", "about", "team", "home", "login", "signup",
+        "company", "in", "pub", "orgs", "topics", "features", "pricing",
+        "profile", "profiles", "index", "default", "error", "unknown", "untitled", "account", "member",
+    }
 )
 RE_DRE_NUM = re.compile(r"\b(?:CA\s*)?(?:DRE|BRE)\s*#?:?\s*(0\d{7})\b", re.I)
 RE_EMAIL_TEXT = re.compile(r"\b([A-Za-z0-9][A-Za-z0-9._%+-]{1,40}@[A-Za-z0-9.-]+\.[A-Za-z]{2,15})\b")
@@ -202,6 +217,70 @@ def _extract_pivots(
     }
 
 
+def _extract_pivots_from_profile(
+    *,
+    profile_label: str,
+    profile_data: dict[str, Any],
+    seen_handles: set[str],
+    seen_domains: set[str],
+    seen_emails: set[str],
+    re_handle: re.Pattern[str],
+    re_domain: re.Pattern[str],
+    re_email: re.Pattern[str],
+) -> list[tuple[str, str, str, str, str, str]]:
+    """Extract provenanced pivots from an enriched public social profile.
+
+    Returns list of (parent_type, parent_val, relation, child_type, child_val, reason).
+    """
+    out: list[tuple[str, str, str, str, str, str]] = []
+    bio = str(profile_data.get("bio") or "")
+    blog = str(profile_data.get("blog") or "").strip()
+    display_name = str(profile_data.get("name") or "").strip()
+    tw = str(profile_data.get("twitter_username") or "").strip().lstrip("@")
+    email = str(profile_data.get("email") or "").strip().lower()
+    links = [str(u).strip() for u in (profile_data.get("links") or []) if u]
+
+    # 1. Explicit blog / website URL -> Domain pivot
+    candidate_urls = ([blog] if blog else []) + links + RE_URL_IN_TEXT.findall(bio)
+    for raw_u in candidate_urls:
+        u = raw_u if "://" in raw_u else f"https://{raw_u}"
+        try:
+            host = (urlparse(u).hostname or "").lower().lstrip("www.")
+            base = _base_domain(host)
+            if base and base not in GENERIC_DOMAINS and base not in seen_domains and re_domain.match(base):
+                seen_domains.add(base)
+                rel = "profile_blog" if raw_u == blog else "profile_link"
+                out.append(("Profile", profile_label, rel, "Domain", base, f"Extracted from {profile_label}"))
+        except Exception:
+            pass
+        # Also check if an outbound link is another social profile handle
+        for pat in RE_SOCIAL_HANDLE:
+            m = pat.search(u)
+            if m:
+                h = m.group(1).strip().split(".")[0] if "bsky.app" in u.lower() else m.group(1).strip()
+                if h and h.lower() not in BAD_HANDLES and h.lower() not in seen_handles and re_handle.match(h):
+                    seen_handles.add(h.lower())
+                    out.append(("Profile", profile_label, "profile_social_link", "Handle", h, f"Outbound link on {profile_label}"))
+
+    # 2. Twitter username or single-token handle-like display name (e.g. GitHub name="hlldvr")
+    if tw and tw.lower() not in BAD_HANDLES and tw.lower() not in seen_handles and re_handle.match(tw):
+        seen_handles.add(tw.lower())
+        out.append(("Profile", profile_label, "profile_twitter", "Handle", tw, f"Twitter link on {profile_label}"))
+
+    if display_name and " " not in display_name and re_handle.match(display_name) and display_name.lower() not in BAD_HANDLES:
+        # Always emit the provenance link even if already seen (ties two aliases together in Mermaid!)
+        out.append(("Profile", profile_label, "profile_alias", "Handle", display_name, f"Display name alias on {profile_label}"))
+        seen_handles.add(display_name.lower())
+
+    # 3. Public email on profile or in bio
+    for candidate_em in ([email] if email else []) + [m.group(1).lower() for m in RE_EMAIL_TEXT.finditer(bio)]:
+        if candidate_em and candidate_em not in seen_emails and "example.com" not in candidate_em and re_email.match(candidate_em):
+            seen_emails.add(candidate_em)
+            out.append(("Profile", profile_label, "profile_email", "Email", candidate_em, f"Public email on {profile_label}"))
+
+    return out
+
+
 def _render_dossier_markdown(
     *,
     target_title: str,
@@ -217,6 +296,8 @@ def _render_dossier_markdown(
     domain_results: list[dict[str, Any]],
     mermaid_graph: str,
     overlaps: list[dict[str, Any]],
+    waves_run: int = 2,
+    profile_enrichments: Optional[list[dict[str, Any]]] = None,
 ) -> str:
     dom_summary = ", ".join(f"`{d.get('domain')}`" for d in domain_results) or "None"
     hdl_summary = ", ".join(f"`{h.get('username')}` ({h.get('claimed_count', 0)} hits)" for h in handle_results) or "None"
@@ -241,7 +322,7 @@ def _render_dossier_markdown(
         "",
         "> [!INFO] Case Scope & Guardrails",
         f"> **Target:** {target_title} | **Case ID:** `{case_id}`",
-        f"> **Method:** 100% passive, free, publicly available data collected via `osint-lab` (2-wave pivot engine) on {today}.",
+        f"> **Method:** 100% passive, free, publicly available data collected via `osint-lab` ({waves_run}-wave convergence pivot engine) on {today}.",
         f"> **Tools Run:** {', '.join(f'`{t}`' for t in dict.fromkeys(tools_run))}",
         "",
         "## 1. Executive Summary & Pivot Trail",
@@ -253,9 +334,22 @@ def _render_dossier_markdown(
     ]
     if pivot_log:
         lines.append("")
-        lines.append("### Wave 1 -> Wave 2 Automatic Pivots")
+        lines.append(f"### Multi-Wave Convergence Log ({waves_run} wave(s))")
         for pl in pivot_log:
             lines.append(f"- {pl}")
+    if profile_enrichments:
+        lines += [
+            "",
+            "### Enriched Public Social Profiles (Bio / Blog / Alias Extraction)",
+            "| Profile | Display Name | Blog / Website | Bio Excerpt |",
+            "| :--- | :--- | :--- | :--- |",
+        ]
+        for pe in profile_enrichments[:15]:
+            plbl = str(pe.get("profile", "")).replace("|", "-")
+            pname = str(pe.get("name") or "—").replace("|", "-")[:60]
+            pblog = str(pe.get("blog") or "—").replace("|", "-")[:80]
+            pbio = str(pe.get("bio") or "—").replace("|", "-").replace("\n", " ")[:120]
+            lines.append(f"| {plbl} | {pname} | {pblog} | {pbio} |")
 
     # Section 2: Corporate, Court & Regulatory Records
     lines += [

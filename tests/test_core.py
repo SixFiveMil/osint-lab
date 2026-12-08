@@ -368,3 +368,46 @@ def test_virtual_office_detection_and_ip_ssrf_guard():
 
     for et in ("Phone", "Address", "IP", "ASN", "Profile"):
         assert et in srv.VALID_ENTITY_TYPES
+        assert et in srv.ALLOWED_ENTITY_TYPES
+
+    # Verify InvestigateRequest coerces list/int fields sent by LLMs without 422
+    inv = srv.InvestigateRequest(
+        name="Jordan Vance",
+        username=["jvance", "jvance-sec"],
+        email=["jordan@acmecyberholdings.example"],
+        license_id=1987654,
+    )
+    assert inv.username == "jvance, jvance-sec"
+    assert inv.email == "jordan@acmecyberholdings.example"
+    assert inv.license_id == "1987654"
+
+
+def test_profile_pivot_extraction_and_medium_regex():
+    from app.investigator import RE_SOCIAL_HANDLE, _extract_pivots_from_profile
+    from app.server import RE_DOMAIN, RE_EMAIL, RE_HANDLE
+
+    # Medium @handle regex extracts cleanly
+    matched = [m.group(1) for pat in RE_SOCIAL_HANDLE for m in [pat.search("https://medium.com/@Wortz/some-article-123")] if m]
+    assert "Wortz" in matched
+
+    # Profile metadata extracts blog domain + cross-alias link + bio email with exact provenance
+    pivs = _extract_pivots_from_profile(
+        profile_label="GitHub: https://github.com/SixFiveMil",
+        profile_data={
+            "name": "hlldvr",
+            "blog": "https://codeandcypher.example",
+            "bio": "Contact jordan@codeandcypher.example",
+            "twitter_username": "jvance_sec",
+        },
+        seen_handles={"sixfivemil"},
+        seen_domains=set(),
+        seen_emails=set(),
+        re_handle=RE_HANDLE,
+        re_domain=RE_DOMAIN,
+        re_email=RE_EMAIL,
+    )
+    rels = {(p[2], p[3], p[4]) for p in pivs}
+    assert ("profile_blog", "Domain", "codeandcypher.example") in rels
+    assert ("profile_alias", "Handle", "hlldvr") in rels
+    assert ("profile_twitter", "Handle", "jvance_sec") in rels
+    assert ("profile_email", "Email", "jordan@codeandcypher.example") in rels
