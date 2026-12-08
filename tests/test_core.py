@@ -262,16 +262,50 @@ def test_case_triage_workflow_mermaid_and_ui(tmp_path, monkeypatch):
                     "value": "jordan@acmecyberholdings.example",
                     "status": "confirmed",
                     "notes": "Known work email",
-                }
+                },
+                {
+                    "entity_type": "Profile",
+                    "value": "GitHub: https://github.com/jvance-sec",
+                    "status": "confirmed",
+                    "notes": "Confirmed bio match",
+                },
+                {
+                    "entity_type": "Profile",
+                    "value": "TikTok: https://tiktok.com/@jvance-sec",
+                    "status": "rejected",
+                    "notes": "Unrelated username collision",
+                },
             ],
         },
     )
     assert tr.status_code == 200
     tcase = tr.json()["case"]
-    assert tcase["counts"]["confirmed"] == 2
-    assert tcase["counts"]["rejected"] == 1
+    ents2 = {e["value"]: e["id"] for e in tcase["entities"]}
+
+    # 3b. Link two confirmed entities with same_person_as
+    tr_link = client.post(
+        f"/case/{cid}/triage",
+        headers=hdr,
+        json={
+            "add_edges": [
+                {
+                    "src_entity_id": ents2["@jvance-sec"],
+                    "dst_entity_id": ents2["GitHub: https://github.com/jvance-sec"],
+                    "relation": "same_person_as",
+                }
+            ]
+        },
+    )
+    assert tr_link.status_code == 200
+    tcase = tr_link.json()["case"]
+    assert tcase["counts"]["confirmed"] == 3
+    assert tcase["counts"]["rejected"] == 2
     assert "Wrong Person Collision" not in tcase["mermaid"]
+    assert "TikTok:" not in tcase["mermaid"]
     assert "jordan@acmecyberholdings.example" in tcase["mermaid"]
+    assert "same_person_as" in tcase["mermaid"]
+    assert "Analyst-Verified Attribution & Triaged Findings" in tcase["dossier_markdown"]
+    assert "same_person_as" in tcase["dossier_markdown"]
     assert "class " in tcase["mermaid"]
 
     # 4. Verify /ui serves XSS-safe HTML

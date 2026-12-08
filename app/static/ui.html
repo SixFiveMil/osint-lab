@@ -187,7 +187,19 @@
       </div>
 
       <div class="card">
-        <h2>Entity Triage Queue</h2>
+        <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+          <h2 style="margin:0;">Entity &amp; Per-Site Profile Triage Queue</h2>
+          <div class="row">
+            <label for="filterStatus" style="margin:0;">Filter:</label>
+            <select id="filterStatus" style="width:auto;">
+              <option value="all">All</option>
+              <option value="unverified">Unverified</option>
+              <option value="confirmed">Confirmed</option>
+              <option value="rejected">Rejected</option>
+              <option value="profiles">Profiles Only</option>
+            </select>
+          </div>
+        </div>
         <table>
           <thead>
             <tr>
@@ -203,29 +215,56 @@
         </table>
       </div>
 
-      <div class="card">
-        <h2>Add Manual Lead</h2>
-        <div class="grid-2">
-          <div>
-            <label for="addType">Entity Type</label>
-            <select id="addType">
-              <option value="Handle">Handle</option>
-              <option value="Domain">Domain</option>
-              <option value="Email">Email</option>
-              <option value="Company">Company</option>
-              <option value="Person">Person</option>
-              <option value="License">License (CA DRE)</option>
-              <option value="URL">URL</option>
-            </select>
+      <div class="grid-2">
+        <div class="card">
+          <h2>Add Manual Lead</h2>
+          <div class="grid-2">
+            <div>
+              <label for="addType">Entity Type</label>
+              <select id="addType">
+                <option value="Handle">Handle</option>
+                <option value="Profile">Profile (Site: URL)</option>
+                <option value="Domain">Domain</option>
+                <option value="Email">Email</option>
+                <option value="Company">Company</option>
+                <option value="Person">Person</option>
+                <option value="License">License (CA DRE)</option>
+                <option value="URL">URL</option>
+              </select>
+            </div>
+            <div>
+              <label for="addValue">Value</label>
+              <input id="addValue" placeholder="e.g. @handle, GitHub: https://..." />
+            </div>
           </div>
-          <div>
-            <label for="addValue">Value</label>
-            <input id="addValue" placeholder="e.g. @handle, domain.com, user@example.com" />
+          <div class="row" style="margin-top:8px;">
+            <input id="addNote" placeholder="Optional analyst context / provenance note" style="flex:1;" />
+            <button id="addLeadBtn">Add as Confirmed</button>
           </div>
         </div>
-        <div class="row" style="margin-top:8px;">
-          <input id="addNote" placeholder="Optional analyst context / provenance note" style="flex:1;" />
-          <button id="addLeadBtn">Add as Confirmed</button>
+
+        <div class="card">
+          <h2>Link Two Entities (Attribution)</h2>
+          <div class="grid-2">
+            <div>
+              <label for="linkSrc">Entity / Profile A</label>
+              <select id="linkSrc"></select>
+            </div>
+            <div>
+              <label for="linkDst">Entity / Profile B</label>
+              <select id="linkDst"></select>
+            </div>
+          </div>
+          <div class="row" style="margin-top:8px;">
+            <select id="linkRel" style="flex:1;">
+              <option value="same_person_as">same_person_as (Same individual across sites/aliases)</option>
+              <option value="corroborates">corroborates (Independent supporting evidence)</option>
+              <option value="controls">controls (Owns/operates domain or account)</option>
+              <option value="affiliated_with">affiliated_with (Org / employer link)</option>
+              <option value="uses_email">uses_email (Email linked to profile/handle)</option>
+            </select>
+            <button id="linkEntitiesBtn">Link Entities</button>
+          </div>
         </div>
       </div>
 
@@ -329,15 +368,52 @@
       document.getElementById("caseMeta").textContent =
         `Waves: ${detail.wave_count} | Confirmed: ${cnt.confirmed} | Unverified: ${cnt.unverified} | Rejected: ${cnt.rejected} | Pending Deepen: ${cnt.pending_deepen}`;
 
+      const filterVal = document.getElementById("filterStatus").value;
+      const allEnts = detail.entities || [];
+
+      // Populate entity-to-entity attribution dropdowns (non-rejected entities)
+      const linkSrc = document.getElementById("linkSrc");
+      const linkDst = document.getElementById("linkDst");
+      linkSrc.textContent = "";
+      linkDst.textContent = "";
+      for (const ent of allEnts) {
+        if (ent.status === "rejected") continue;
+        const label = `[${ent.status}] ${ent.type}: ${ent.value}`.slice(0, 95);
+        const optA = document.createElement("option");
+        optA.value = String(ent.id);
+        optA.textContent = label;
+        const optB = document.createElement("option");
+        optB.value = String(ent.id);
+        optB.textContent = label;
+        linkSrc.appendChild(optA);
+        linkDst.appendChild(optB);
+      }
+
       entityTbody.textContent = "";
-      for (const ent of detail.entities || []) {
+      for (const ent of allEnts) {
+        if (filterVal === "profiles" && ent.type !== "Profile") continue;
+        if (["unverified", "confirmed", "rejected"].includes(filterVal) && ent.status !== filterVal) continue;
+
         const tr = document.createElement("tr");
 
         const tdType = document.createElement("td");
         tdType.textContent = ent.type;
 
         const tdVal = document.createElement("td");
-        tdVal.textContent = ent.value;
+        const urlMatch = String(ent.value || "").match(/https?:\/\/\S+/i);
+        if (urlMatch) {
+          const prefix = String(ent.value).slice(0, urlMatch.index);
+          if (prefix) tdVal.appendChild(document.createTextNode(prefix));
+          const a = document.createElement("a");
+          a.href = urlMatch[0];
+          a.target = "_blank";
+          a.rel = "noopener noreferrer";
+          a.style.color = "var(--accent)";
+          a.textContent = urlMatch[0];
+          tdVal.appendChild(a);
+        } else {
+          tdVal.textContent = ent.value;
+        }
 
         const tdStatus = document.createElement("td");
         const badge = document.createElement("span");
@@ -425,6 +501,32 @@
         setStatus("Error: " + err.message);
       }
     }
+
+    document.getElementById("filterStatus").addEventListener("change", () => {
+      if (currentCaseData) renderCaseDetail(currentCaseData);
+    });
+
+    document.getElementById("linkEntitiesBtn").addEventListener("click", async () => {
+      if (!currentCaseId) return;
+      const srcId = Number(document.getElementById("linkSrc").value);
+      const dstId = Number(document.getElementById("linkDst").value);
+      const rel = document.getElementById("linkRel").value;
+      if (!srcId || !dstId || srcId === dstId) {
+        return setStatus("Select two different entities to link.");
+      }
+      try {
+        setStatus(`Linking #${srcId} --[${rel}]--> #${dstId}...`);
+        const resp = await api(`/case/${encodeURIComponent(currentCaseId)}/triage`, "POST", {
+          add_edges: [{ src_entity_id: srcId, dst_entity_id: dstId, relation: rel }],
+        });
+        renderCaseDetail(resp.case);
+        const dossierPre = document.getElementById("dossierPre");
+        dossierPre.scrollTop = dossierPre.scrollHeight;
+        setStatus(`Linked #${srcId} --[${rel}]--> #${dstId} and updated attribution summary.`);
+      } catch (err) {
+        setStatus("Error: " + err.message);
+      }
+    });
 
     document.getElementById("connectBtn").addEventListener("click", () => {
       sessionStorage.setItem("osint_lab_token", getToken());

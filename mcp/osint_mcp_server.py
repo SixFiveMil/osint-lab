@@ -186,11 +186,16 @@ async def osint_triage_case(
     case_id: str,
     updates: Optional[list[dict[str, Any]]] = None,
     add_entities: Optional[list[dict[str, Any]]] = None,
+    add_edges: Optional[list[dict[str, Any]]] = None,
 ) -> dict[str, Any]:
-    """Confirm, reject, or annotate existing entities, or inject manual confirmed leads into a case."""
+    """Confirm, reject, or annotate existing entities/profiles, inject manual leads, or link two entities (e.g. same_person_as)."""
     return await _post(
         f"/case/{case_id}/triage",
-        {"updates": updates or [], "add_entities": add_entities or []},
+        {
+            "updates": updates or [],
+            "add_entities": add_entities or [],
+            "add_edges": add_edges or [],
+        },
         timeout=30.0,
     )
 

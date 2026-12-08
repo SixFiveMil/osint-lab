@@ -1841,6 +1841,20 @@ async def run_investigation(req: InvestigateRequest) -> dict[str, Any]:
         u = hr.get("username", "")
         if u:
             g_edges.append(GraphEdgeIn(src_type=root_type, src_value=name, dst_type="Handle", dst_value=f"@{u}", relation="handle", source="osint_person_handles"))
+            for p in (hr.get("claimed_profiles") or [])[:15]:
+                site = str(p.get("site") or "").strip()
+                purl = str(p.get("url") or "").strip()
+                if site and purl:
+                    g_edges.append(
+                        GraphEdgeIn(
+                            src_type="Handle",
+                            src_value=f"@{u}",
+                            dst_type="Profile",
+                            dst_value=f"{site}: {purl}",
+                            relation="claimed_profile",
+                            source="maigret",
+                        )
+                    )
     for dre in dre_results:
         if dre.get("found"):
             g_edges.append(GraphEdgeIn(src_type=root_type, src_value=name, dst_type="License", dst_value=f"CA DRE #{dre.get('license_id')}", relation="licensed_as", source="osint_ca_dre_lookup"))
@@ -1917,7 +1931,8 @@ async def run_investigation(req: InvestigateRequest) -> dict[str, Any]:
 # HITL Case Triage & Deeper-Wave Workbench (v2.3)
 # ---------------------------------------------------------------------------
 VALID_TRIAGE_STATUSES = frozenset({"unverified", "confirmed", "rejected"})
-VALID_ENTITY_TYPES = frozenset({"Person", "Company", "Domain", "Email", "Handle", "License", "URL", "IP"})
+VALID_ENTITY_TYPES = frozenset({"Person", "Company", "Domain", "Email", "Handle", "Profile", "License", "URL", "IP"})
+VALID_LINK_RELATIONS = frozenset({"same_person_as", "corroborates", "controls", "affiliated_with", "uses_email", "claimed_profile", "analyst_link"})
 
 
 class TriageUpdateItem(BaseModel):
@@ -1934,9 +1949,17 @@ class TriageAddEntityItem(BaseModel):
     relation_to_root: str = Field(default="analyst_added", max_length=48)
 
 
+class TriageAddEdgeItem(BaseModel):
+    src_entity_id: int
+    dst_entity_id: int
+    relation: str = Field(default="same_person_as", max_length=48)
+    notes: str = Field(default="", max_length=300)
+
+
 class CaseTriageRequest(BaseModel):
     updates: list[TriageUpdateItem] = Field(default_factory=list, max_length=100)
     add_entities: list[TriageAddEntityItem] = Field(default_factory=list, max_length=30)
+    add_edges: list[TriageAddEdgeItem] = Field(default_factory=list, max_length=30)
 
 
 class CaseDeepenRequest(BaseModel):
@@ -2100,6 +2123,75 @@ def _sync_dossier_mermaid(dossier_md: str, mermaid_graph: str) -> str:
     )
 
 
+def _sync_dossier_triage_summary(dossier_md: str, graph: dict[str, Any]) -> str:
+    """Upsert an Analyst-Verified Attribution & Triaged Findings block and sync Mermaid."""
+    md = _sync_dossier_mermaid(dossier_md, graph.get("mermaid", "flowchart LR"))
+    ents = graph.get("entities") or []
+    edges = graph.get("edges") or []
+    by_id = {e["id"]: e for e in ents}
+
+    confirmed = [e for e in ents if e.get("status") == "confirmed"]
+    rejected = [e for e in ents if e.get("status") == "rejected"]
+    analyst_links = [
+        ed for ed in edges
+        if ed.get("source") == "analyst_manual" or ed.get("relation") in ("same_person_as", "corroborates", "controls")
+    ]
+
+    lines = [
+        "<!-- TRIAGE_SUMMARY_START -->",
+        "## Analyst-Verified Attribution & Triaged Findings",
+        f"- **Confirmed Entities & Profiles:** {len(confirmed)} | **Rejected False Positives:** {len(rejected)} | **Analyst-Confirmed Links:** {len(analyst_links)}",
+        "",
+        "### Confirmed Entities & Profiles",
+        "| Type | Value | Source | Analyst Note |",
+        "| :--- | :--- | :--- | :--- |",
+    ]
+    if confirmed:
+        for e in confirmed:
+            val = str(e.get("value", "")).replace("|", "-")
+            note = str(e.get("analyst_notes") or e.get("notes") or "—").replace("|", "-")
+            lines.append(f"| {e.get('type')} | {val} | {e.get('source', '')} | {note} |")
+    else:
+        lines.append("| — | No entities confirmed yet | — | — |")
+
+    if analyst_links:
+        lines += [
+            "",
+            "### Confirmed Cross-Platform & Alias Links",
+            "| Entity A | Relation | Entity B |",
+            "| :--- | :--- | :--- |",
+        ]
+        for ed in analyst_links:
+            s = by_id.get(ed.get("src_id"))
+            d = by_id.get(ed.get("dst_id"))
+            if s and d and s.get("status") != "rejected" and d.get("status") != "rejected":
+                lines.append(
+                    f"| `{s['type']}: {str(s['value']).replace('|', '-')}` | **{ed.get('relation')}** | `{d['type']}: {str(d['value']).replace('|', '-')}` |"
+                )
+
+    if rejected:
+        lines += [
+            "",
+            "### Explicitly Rejected (Excluded from Attribution)",
+        ]
+        for e in rejected:
+            note = f" — {e.get('analyst_notes')}" if e.get("analyst_notes") else ""
+            lines.append(f"- ~~{e.get('type')}: {e.get('value')}~~{note}")
+
+    lines.append("<!-- TRIAGE_SUMMARY_END -->")
+    block = "\n".join(lines)
+
+    if "<!-- TRIAGE_SUMMARY_START -->" in md and "<!-- TRIAGE_SUMMARY_END -->" in md:
+        return re.sub(
+            r"<!-- TRIAGE_SUMMARY_START -->.*?<!-- TRIAGE_SUMMARY_END -->",
+            lambda _: block,
+            md,
+            count=1,
+            flags=re.S,
+        )
+    return (md.rstrip() + "\n\n" + block + "\n") if md.strip() else (block + "\n")
+
+
 @app.post("/case/{case_id}/triage", dependencies=[Depends(require_bearer)])
 async def triage_case(case_id: str, req: CaseTriageRequest) -> dict[str, Any]:
     cid = case_id.strip()
@@ -2177,20 +2269,54 @@ async def triage_case(case_id: str, req: CaseTriageRequest) -> dict[str, Any]:
                     (cid, root_id, new_row[0], rel, now_iso),
                 )
 
+        added_edges = 0
+        for edge in req.add_edges:
+            if edge.src_entity_id == edge.dst_entity_id:
+                continue
+            rel = RE_CTRL.sub("", edge.relation).strip()[:48] or "same_person_as"
+            if rel not in VALID_LINK_RELATIONS:
+                rel = "analyst_link"
+            src_ok = conn.execute(
+                "SELECT id FROM graph_entities WHERE id = ? AND case_id = ?",
+                (edge.src_entity_id, cid),
+            ).fetchone()
+            dst_ok = conn.execute(
+                "SELECT id FROM graph_entities WHERE id = ? AND case_id = ?",
+                (edge.dst_entity_id, cid),
+            ).fetchone()
+            if src_ok and dst_ok:
+                cur = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO graph_edges (case_id, src_entity_id, dst_entity_id, relation, source, created_at)
+                    VALUES (?, ?, ?, ?, 'analyst_manual', ?)
+                    """,
+                    (cid, edge.src_entity_id, edge.dst_entity_id, rel, now_iso),
+                )
+                if cur.rowcount > 0:
+                    added_edges += 1
+
         conn.execute(
             "UPDATE cases SET updated_at = ? WHERE case_id = ?",
             (now_iso, cid),
         )
         conn.commit()
 
-    # Keep the saved dossier's embedded Mermaid graph in sync with latest triage verdicts
+    # Keep the saved dossier's Mermaid graph and Analyst-Verified Attribution block in sync
     g_fresh = await graph_get_case(cid)
     with sqlite3.connect(CACHE_DB_PATH) as conn:
         drow = conn.execute("SELECT dossier_markdown FROM cases WHERE case_id = ?", (cid,)).fetchone()
-        if drow and drow[0]:
-            synced_md = _sync_dossier_mermaid(drow[0], g_fresh.get("mermaid", "flowchart LR"))
-            conn.execute("UPDATE cases SET dossier_markdown = ? WHERE case_id = ?", (synced_md, cid))
-            conn.commit()
+        synced_md = _sync_dossier_triage_summary(drow[0] if drow else "", g_fresh)
+        conn.execute(
+            """
+            INSERT INTO cases (case_id, target_title, created_at, updated_at, wave_count, dossier_markdown)
+            VALUES (?, ?, ?, ?, 1, ?)
+            ON CONFLICT(case_id) DO UPDATE SET
+                updated_at = excluded.updated_at,
+                dossier_markdown = excluded.dossier_markdown
+            """,
+            (cid, cid, now_iso, now_iso, synced_md),
+        )
+        conn.commit()
 
     detail = await get_case_detail(cid)
     return {
@@ -2198,6 +2324,7 @@ async def triage_case(case_id: str, req: CaseTriageRequest) -> dict[str, Any]:
         "case_id": cid,
         "updated_entities": updated_count,
         "added_entities": added_count,
+        "added_edges": added_edges,
         "case": detail,
     }
 
@@ -2245,7 +2372,7 @@ async def deepen_case(case_id: str, req: CaseDeepenRequest) -> dict[str, Any]:
         f"## Wave {next_wave}: Analyst-Guided Deeper Pass ({now_iso[:10]})",
         "> Triggered exclusively on analyst-confirmed entities (rejected false positives suppressed).",
     ]
-    new_discoveries: list[tuple[str, str, str, str]] = []  # (type, value, relation, source)
+    new_discoveries: list[tuple[int, str, str, str, str]] = []  # (parent_id, type, value, relation, source)
     processed_ids: list[int] = []
 
     async with httpx.AsyncClient(follow_redirects=True) as client:
@@ -2265,14 +2392,15 @@ async def deepen_case(case_id: str, req: CaseDeepenRequest) -> dict[str, Any]:
                         f"- **Public Repos:** {gh.get('public_repos', 0)} | **Bio:** `{str(gh.get('bio') or 'N/A')[:140]}`\n"
                         f"- **Original Repos:** {repo_links}"
                     )
+                    new_discoveries.append((eid, "Profile", f"GitHub: https://github.com/{gh.get('login')}", "claimed_profile", f"github:{handle}"))
                     blog = str(gh.get("blog") or "").strip()
                     if blog:
                         host = (urlparse(blog if "://" in blog else f"https://{blog}").hostname or "").lower().lstrip("www.")
                         if RE_DOMAIN.match(host):
-                            new_discoveries.append(("Domain", host, "github_blog", f"github:{handle}"))
+                            new_discoveries.append((eid, "Domain", host, "github_blog", f"github:{handle}"))
                     tw = str(gh.get("twitter_username") or "").strip().lstrip("@")
                     if tw and RE_HANDLE.match(tw) and tw.lower() != handle.lower():
-                        new_discoveries.append(("Handle", f"@{tw}", "github_twitter", f"github:{handle}"))
+                        new_discoveries.append((eid, "Handle", f"@{tw}", "github_twitter", f"github:{handle}"))
                 try:
                     mh = await person_handles(HandlesRequest(username=handle, top_sites=req.maigret_top_sites))
                     profs = mh.get("claimed_profiles") or []
@@ -2280,7 +2408,11 @@ async def deepen_case(case_id: str, req: CaseDeepenRequest) -> dict[str, Any]:
                         f"### Handle `@{handle}` — Expanded Maigret (top {req.maigret_top_sites}: {mh.get('claimed_count', 0)} claimed, unverified)"
                     )
                     for p in profs[:15]:
-                        findings_md.append(f"- **{p.get('site')}:** {p.get('url')}")
+                        site = str(p.get("site") or "").strip()
+                        purl = str(p.get("url") or "").strip()
+                        findings_md.append(f"- **{site}:** {purl}")
+                        if site and purl:
+                            new_discoveries.append((eid, "Profile", f"{site}: {purl}", "claimed_profile", f"maigret:{handle}"))
                 except Exception:
                     pass
 
@@ -2321,8 +2453,10 @@ async def deepen_case(case_id: str, req: CaseDeepenRequest) -> dict[str, Any]:
                         f"- **Gravatar:** {'Found (' + str(grav.get('displayName') or grav.get('preferredUsername') or grav.get('profileUrl')) + ')' if grav.get('found') else 'None'}\n"
                         f"- **Holehe Registrations:** {', '.join(holehe[:15]) or 'None'}"
                     )
+                    if grav.get("found") and grav.get("profileUrl"):
+                        new_discoveries.append((eid, "Profile", f"Gravatar: {grav['profileUrl']}", "claimed_profile", f"email:{em}"))
                     if grav.get("preferredUsername") and RE_HANDLE.match(str(grav["preferredUsername"])):
-                        new_discoveries.append(("Handle", f"@{grav['preferredUsername']}", "gravatar_handle", f"email:{em}"))
+                        new_discoveries.append((eid, "Handle", f"@{grav['preferredUsername']}", "gravatar_handle", f"email:{em}"))
                 except Exception:
                     pass
 
@@ -2374,7 +2508,7 @@ async def deepen_case(case_id: str, req: CaseDeepenRequest) -> dict[str, Any]:
                 "UPDATE graph_entities SET deepened = 1, updated_at = ? WHERE id = ? AND case_id = ?",
                 (now_iso, pid, cid),
             )
-        for dtype, dval, drel, dsrc in new_discoveries:
+        for parent_id, dtype, dval, drel, dsrc in new_discoveries:
             dnorm = dval.lower().strip()
             if (dtype, dnorm) in rejected_norms:
                 continue
@@ -2387,23 +2521,24 @@ async def deepen_case(case_id: str, req: CaseDeepenRequest) -> dict[str, Any]:
             )
             if cur.rowcount > 0:
                 added_new += 1
-                new_id = conn.execute(
-                    "SELECT id FROM graph_entities WHERE case_id = ? AND entity_type = ? AND norm_value = ?",
-                    (cid, dtype, dnorm),
-                ).fetchone()[0]
+            new_row = conn.execute(
+                "SELECT id FROM graph_entities WHERE case_id = ? AND entity_type = ? AND norm_value = ?",
+                (cid, dtype, dnorm),
+            ).fetchone()
+            if new_row and new_row[0] != parent_id:
                 conn.execute(
                     """
                     INSERT OR IGNORE INTO graph_edges (case_id, src_entity_id, dst_entity_id, relation, source, created_at)
                     VALUES (?, ?, ?, ?, ?, ?)
                     """,
-                    (cid, root_id, new_id, drel[:48], dsrc[:120], now_iso),
+                    (cid, parent_id or root_id, new_row[0], drel[:48], dsrc[:120], now_iso),
                 )
 
         conn.commit()
 
     g_fresh = await graph_get_case(cid)
-    base_md = _sync_dossier_mermaid(case_row[2] if case_row else "", g_fresh.get("mermaid", "flowchart LR"))
-    updated_dossier = (base_md + "\n" + "\n".join(findings_md)).strip() + "\n"
+    base_md = (case_row[2] if case_row else "") + "\n" + "\n".join(findings_md)
+    updated_dossier = _sync_dossier_triage_summary(base_md, g_fresh)
     with sqlite3.connect(CACHE_DB_PATH) as conn:
         conn.execute(
             """
