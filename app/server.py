@@ -111,10 +111,14 @@ ALLOWED_ENTITY_TYPES = {
     "Domain",
     "Email",
     "Handle",
+    "Profile",
     "License",
     "Phone",
+    "Address",
     "Location",
     "URL",
+    "IP",
+    "ASN",
 }
 
 MAX_DOC_BYTES = 10 * 1024 * 1024      # 10 MiB for ExifTool
@@ -1675,7 +1679,7 @@ class InvestigateRequest(BaseModel):
     company: Optional[str] = Field(default=None, max_length=120)
     domain: Optional[str] = Field(default=None, max_length=253)
     email: Optional[str] = Field(default=None, max_length=254)
-    username: Optional[str] = Field(default=None, max_length=40)
+    username: Optional[str] = Field(default=None, max_length=200)
     license_id: Optional[str] = Field(default=None, max_length=9)
     case_id: Optional[str] = Field(default=None, max_length=64)
     enable_wave2: bool = True
@@ -1687,15 +1691,20 @@ async def run_investigation(req: InvestigateRequest) -> dict[str, Any]:
     company = RE_CTRL.sub("", req.company).strip() if req.company else ""
     domain = req.domain.strip().lower().rstrip(".") if req.domain else ""
     email = req.email.strip().lower() if req.email else ""
-    username = req.username.strip() if req.username else ""
+    raw_usernames = req.username.strip() if req.username else ""
     license_id = req.license_id.strip() if req.license_id else ""
 
     if domain and not RE_DOMAIN.match(domain):
         domain = ""
     if email and not RE_EMAIL.match(email):
         email = ""
-    if username and not RE_HANDLE.match(username):
-        username = ""
+    seed_usernames: list[str] = []
+    for part in re.split(r"[,\s]+", raw_usernames):
+        h = part.strip().lstrip("@")
+        if h and RE_HANDLE.match(h) and h.lower() not in {x.lower() for x in seed_usernames}:
+            seed_usernames.append(h)
+    seed_usernames = seed_usernames[:4]
+    username = seed_usernames[0] if seed_usernames else ""
     if license_id and not RE_CA_DRE.match(license_id):
         license_id = ""
 
@@ -1736,8 +1745,9 @@ async def run_investigation(req: InvestigateRequest) -> dict[str, Any]:
         if email:
             w1_tasks["email"] = _safe(person_email(EmailRequest(email=email, run_holehe=True)))
             tools_run.append("osint_email_footprint")
-        if username:
-            w1_tasks["handle"] = _safe(person_handles(HandlesRequest(username=username, top_sites=100)))
+        if seed_usernames:
+            for idx, su in enumerate(seed_usernames):
+                w1_tasks[f"handle_{idx}"] = _safe(person_handles(HandlesRequest(username=su, top_sites=100)))
             tools_run.append("osint_person_handles")
         if license_id:
             w1_tasks["dre"] = _safe(ca_dre_lookup(CaDreRequest(license_id=license_id)))
@@ -1757,8 +1767,10 @@ async def run_investigation(req: InvestigateRequest) -> dict[str, Any]:
         domain_results.append(w1["dom"])
     if isinstance(w1.get("email"), dict) and w1["email"].get("ok"):
         email_results.append(w1["email"])
-    if isinstance(w1.get("handle"), dict) and w1["handle"].get("ok"):
-        handle_results.append(w1["handle"])
+    for idx in range(len(seed_usernames)):
+        hv = w1.get(f"handle_{idx}")
+        if isinstance(hv, dict) and hv.get("ok"):
+            handle_results.append(hv)
     if isinstance(w1.get("dre"), dict) and w1["dre"].get("ok"):
         dre_results.append(w1["dre"])
 
@@ -1770,7 +1782,7 @@ async def run_investigation(req: InvestigateRequest) -> dict[str, Any]:
             seed_company=company,
             seed_domains={domain} if domain else set(),
             seed_emails={email} if email else set(),
-            seed_handles={username} if username else set(),
+            seed_handles=set(seed_usernames),
             seed_dres={license_id} if license_id else set(),
             web_hits=web_hits,
             email_results=email_results,
@@ -1935,9 +1947,7 @@ async def run_investigation(req: InvestigateRequest) -> dict[str, Any]:
 # HITL Case Triage & Deeper-Wave Workbench (v2.3)
 # ---------------------------------------------------------------------------
 VALID_TRIAGE_STATUSES = frozenset({"unverified", "confirmed", "rejected"})
-VALID_ENTITY_TYPES = frozenset(
-    {"Person", "Company", "Domain", "Email", "Handle", "Profile", "License", "URL", "IP", "ASN", "Phone", "Address"}
-)
+VALID_ENTITY_TYPES = frozenset(ALLOWED_ENTITY_TYPES)
 VALID_LINK_RELATIONS = frozenset(
     {"same_person_as", "corroborates", "controls", "affiliated_with", "uses_email", "claimed_profile", "analyst_link"}
 )

@@ -368,3 +368,4 @@ def test_virtual_office_detection_and_ip_ssrf_guard():
 
     for et in ("Phone", "Address", "IP", "ASN", "Profile"):
         assert et in srv.VALID_ENTITY_TYPES
+        assert et in srv.ALLOWED_ENTITY_TYPES
