@@ -32,6 +32,7 @@ COPY app/requirements.txt /app/requirements.txt
 RUN pip install --upgrade pip && pip install -r /app/requirements.txt
 
 COPY app/server.py app/investigator.py app/sync_bbot_secrets.py app/entrypoint.sh /app/
+COPY app/static /app/static
 RUN sed -i 's/\r$//' /app/entrypoint.sh && \
     chmod +x /app/entrypoint.sh && \
     mkdir -p /data/evidence /home/osint/.config/bbot && \

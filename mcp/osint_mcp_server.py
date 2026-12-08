@@ -169,5 +169,59 @@ async def osint_case_graph(case_id: str) -> dict[str, Any]:
     return await _get(f"/graph/case/{case_id}", timeout=30.0)
 
 
+@mcp.tool()
+async def osint_list_cases() -> dict[str, Any]:
+    """List all OSINT cases with confirmed, unverified, and rejected entity counts."""
+    return await _get("/cases", timeout=30.0)
+
+
+@mcp.tool()
+async def osint_get_case(case_id: str) -> dict[str, Any]:
+    """Get full case triage detail, entities with verdict status, Mermaid graph, and latest dossier."""
+    return await _get(f"/case/{case_id}", timeout=30.0)
+
+
+@mcp.tool()
+async def osint_triage_case(
+    case_id: str,
+    updates: Optional[list[dict[str, Any]]] = None,
+    add_entities: Optional[list[dict[str, Any]]] = None,
+    add_edges: Optional[list[dict[str, Any]]] = None,
+) -> dict[str, Any]:
+    """Confirm, reject, or annotate existing entities/profiles, inject manual leads, or link two entities (e.g. same_person_as)."""
+    return await _post(
+        f"/case/{case_id}/triage",
+        {
+            "updates": updates or [],
+            "add_entities": add_entities or [],
+            "add_edges": add_edges or [],
+        },
+        timeout=30.0,
+    )
+
+
+@mcp.tool()
+async def osint_deepen_case(
+    case_id: str,
+    run_subfinder: bool = True,
+    run_bbot: bool = False,
+    archive_urls: bool = False,
+    maigret_top_sites: int = 250,
+    include_already_deepened: bool = False,
+) -> dict[str, Any]:
+    """Run a targeted deeper passive wave exclusively on analyst-confirmed entities (suppressing rejected false positives)."""
+    return await _post(
+        f"/case/{case_id}/deepen",
+        {
+            "run_subfinder": run_subfinder,
+            "run_bbot": run_bbot,
+            "archive_urls": archive_urls,
+            "maigret_top_sites": maigret_top_sites,
+            "include_already_deepened": include_already_deepened,
+        },
+        timeout=180.0,
+    )
+
+
 if __name__ == "__main__":
     mcp.run()

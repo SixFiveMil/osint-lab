@@ -88,17 +88,20 @@ docker compose --profile tor up -d --build
 docker compose --profile spiderfoot up -d --build
 ```
 
-### 3. Verify health
+### 3. Verify health & open the Triage Workbench
 
 ```bash
 curl -s http://127.0.0.1:8790/health | python3 -m json.tool
 ```
 
+Open the built-in **HITL Case Triage Workbench** in your browser at `http://127.0.0.1:8790/ui` to review discovered entities, **Confirm / Reject** leads, inject manual offline leads, and trigger a **Deeper Pass** strictly on confirmed entities.
+
 ### 4. Run your first 2-wave investigation
 
 ```bash
+OSINT_LAB_TOKEN="replace-with-your-token"
 curl -s -X POST http://127.0.0.1:8790/investigate \
-  -H "Authorization: Bearer YOUR_OSINT_LAB_TOKEN" \
+  --oauth2-bearer "$OSINT_LAB_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
     "name": "Example Corp",
@@ -125,7 +128,7 @@ Add the entry from [`mcp/claude_desktop_config.example.json`](mcp/claude_desktop
 
 ## API Reference (Summary)
 
-All endpoints except `GET /health` require `Authorization: Bearer <OSINT_LAB_TOKEN>`. Interactive OpenAPI docs are available locally at `http://127.0.0.1:8790/docs`.
+All endpoints except `GET /health` require a bearer token. Interactive OpenAPI docs are available locally at `http://127.0.0.1:8790/docs`.
 
 | Method & Path | Purpose |
 | :--- | :--- |
@@ -143,6 +146,11 @@ All endpoints except `GET /health` require `Authorization: Bearer <OSINT_LAB_TOK
 | `POST /evidence/archive` | SHA-256 tamper-evident webpage snapshot into `/data/evidence` |
 | `POST /graph/record` | Upsert entities & edges into the SQLite case graph |
 | `GET /graph/case/{case_id}` | Fetch case entities, edges, cross-case overlaps, and safe Mermaid flowchart |
+| `GET /cases` | List all cases with confirmed, unverified, and rejected entity counts |
+| `GET /case/{case_id}` | Full case triage detail, entities with verdicts, Mermaid graph, and dossier |
+| `POST /case/{case_id}/triage` | Confirm/reject/annotate entities or inject manual confirmed leads |
+| `POST /case/{case_id}/deepen` | Run targeted deeper passive pass exclusively on confirmed entities |
+| `GET /ui` | Built-in XSS-safe single-page Case Triage Workbench |
 
 ---
 
