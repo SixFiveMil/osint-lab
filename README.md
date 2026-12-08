@@ -99,8 +99,9 @@ Open the built-in **HITL Case Triage Workbench** in your browser at `http://127.
 ### 4. Run your first 2-wave investigation
 
 ```bash
+OSINT_LAB_TOKEN="replace-with-your-token"
 curl -s -X POST http://127.0.0.1:8790/investigate \
-  -H "Authorization: Bearer YOUR_OSINT_LAB_TOKEN" \
+  --oauth2-bearer "$OSINT_LAB_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
     "name": "Example Corp",
@@ -127,7 +128,7 @@ Add the entry from [`mcp/claude_desktop_config.example.json`](mcp/claude_desktop
 
 ## API Reference (Summary)
 
-All endpoints except `GET /health` require `Authorization: Bearer <OSINT_LAB_TOKEN>`. Interactive OpenAPI docs are available locally at `http://127.0.0.1:8790/docs`.
+All endpoints except `GET /health` require a bearer token. Interactive OpenAPI docs are available locally at `http://127.0.0.1:8790/docs`.
 
 | Method & Path | Purpose |
 | :--- | :--- |
