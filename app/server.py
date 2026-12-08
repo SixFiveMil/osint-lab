@@ -1902,24 +1902,35 @@ async def run_investigation(req: InvestigateRequest) -> dict[str, Any]:
             wave_dres: list[tuple[str, str, str, str, str]] = []
             wave_corps: list[tuple[str, str, str, str, str]] = []
 
-            # Step A: Fetch newly discovered public social profiles (GitHub, Bluesky, open HTML profiles)
-            candidate_profiles: list[tuple[str, str, str]] = []  # (owner_handle, site, url)
+            # Step A: Fetch newly discovered eligible public social profiles (skip login-walled before capping; prioritize GitHub/Bluesky APIs)
+            candidate_profiles: list[tuple[int, str, str, str]] = []  # (priority, owner_handle, site, url)
             for hr in handle_results:
                 u = str(hr.get("username") or "").strip()
                 for p in (hr.get("claimed_profiles") or [])[:15]:
                     site = str(p.get("site") or "").strip()
                     purl = str(p.get("url") or "").strip()
-                    if site and purl and purl.lower() not in fetched_profiles:
-                        candidate_profiles.append((u, site, purl))
+                    if not (site and purl) or purl.lower() in fetched_profiles:
+                        continue
+                    try:
+                        phost = (urlparse(purl).hostname or "").lower().lstrip("www.")
+                        pbase = ".".join(phost.split(".")[-2:]) if "." in phost else phost
+                    except Exception:
+                        continue
+                    if phost in LOGIN_WALLED_PROFILE_HOSTS or pbase in LOGIN_WALLED_PROFILE_HOSTS:
+                        fetched_profiles.add(purl.lower())
+                        continue
+                    prio = 0 if phost in {"github.com", "bsky.app"} else 1
+                    candidate_profiles.append((prio, u, site, purl))
 
+            candidate_profiles.sort(key=lambda x: x[0])
             if candidate_profiles:
-                batch_profs = candidate_profiles[:8]
-                for _, _, purl in batch_profs:
+                batch_profs = candidate_profiles[:16]
+                for _, _, _, purl in batch_profs:
                     fetched_profiles.add(purl.lower())
                 prof_res = await asyncio.gather(
-                    *(_safe(_fetch_public_profile_metadata(client, site, purl)) for _, site, purl in batch_profs)
+                    *(_safe(_fetch_public_profile_metadata(client, site, purl)) for _, _, site, purl in batch_profs)
                 )
-                for (_, site, purl), pdata in zip(batch_profs, prof_res):
+                for (_, _, site, purl), pdata in zip(batch_profs, prof_res):
                     if not isinstance(pdata, dict) or not pdata.get("found"):
                         continue
                     plabel = f"{site}: {purl}"
