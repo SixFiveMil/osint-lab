@@ -141,6 +141,9 @@ All endpoints except `GET /health` require a bearer token. Interactive OpenAPI d
 | `POST /registry/ca-dre` | California Department of Real Estate public licensee lookup |
 | `POST /person/handles` | `Maigret` public username correlation |
 | `POST /person/email` | Gravatar, OpenPGP, GitHub, XposedOrNot metadata, and `Holehe` |
+| `POST /person/phone` | Offline `phonenumbers` parsing (E.164, carrier, line type, region) + SearXNG public mentions |
+| `POST /location/address` | OSM Nominatim, U.S. Census County/FIPS, virtual-office detection, and co-located LLC dork |
+| `POST /infra/ip` | Global IP/ASN intel via Shodan InternetDB, ARIN RDAP, and RIPEstat BGP |
 | `POST /dork` | Targeted search query via bundled SearXNG |
 | `POST /doc/metadata` | SSRF-guarded `ExifTool` metadata extraction from public documents |
 | `POST /evidence/archive` | SHA-256 tamper-evident webpage snapshot into `/data/evidence` |

@@ -314,3 +314,57 @@ def test_case_triage_workflow_mermaid_and_ui(tmp_path, monkeypatch):
     assert "osint-lab" in ui_r.text
     assert "innerHTML" not in ui_r.text
     assert "document.write(" not in ui_r.text
+
+
+def test_phone_parsing_and_validation(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    import app.server as srv
+
+    monkeypatch.setattr(srv, "CACHE_DB_PATH", tmp_path / "phone_test.db")
+    monkeypatch.setattr(srv, "EVIDENCE_ROOT", tmp_path / "evidence")
+    srv._init_db()
+
+    async def _fake_searxng(client, query, max_results=8):
+        return [
+            {
+                "title": "Contact — Acme Cyber Holdings LLC",
+                "url": "https://acmecyberholdings.example/contact",
+                "snippet": "Call Acme Cyber Holdings LLC at (760) 555-0199.",
+            }
+        ]
+
+    monkeypatch.setattr(srv, "_query_searxng", _fake_searxng)
+
+    client = TestClient(srv.app)
+    hdr = {"Authorization": f"Bearer {srv.OSINT_LAB_TOKEN}"}
+
+    r_ok = client.post("/person/phone", headers=hdr, json={"phone": "(760) 555-0199"})
+    assert r_ok.status_code == 200
+    body = r_ok.json()
+    assert body["ok"] is True
+    assert body["e164"] == "+17605550199"
+    assert "Acme Cyber Holdings LLC" in body["associated_companies"]
+
+    r_bad = client.post("/person/phone", headers=hdr, json={"phone": "not-a-phone"})
+    assert r_bad.status_code == 400
+
+
+def test_virtual_office_detection_and_ip_ssrf_guard():
+    from fastapi.testclient import TestClient
+
+    import app.server as srv
+
+    assert srv._detect_virtual_office("123 Main St, The UPS Store PMB 402")
+    assert srv._detect_virtual_office("Regus Executive Suites, Suite 500")
+    assert srv._detect_virtual_office("742 Evergreen Terrace, Springfield") == []
+
+    client = TestClient(srv.app)
+    hdr = {"Authorization": f"Bearer {srv.OSINT_LAB_TOKEN}"}
+
+    for private_ip in ("127.0.0.1", "192.168.1.1", "10.0.0.5", "169.254.169.254", "::1"):
+        r = client.post("/infra/ip", headers=hdr, json={"ip": private_ip})
+        assert r.status_code == 400
+
+    for et in ("Phone", "Address", "IP", "ASN", "Profile"):
+        assert et in srv.VALID_ENTITY_TYPES
