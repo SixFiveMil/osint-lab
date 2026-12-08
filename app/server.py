@@ -64,7 +64,7 @@ CACHE_TTL_SECONDS = int(os.environ.get("OSINT_CACHE_TTL", "86400"))
 EVIDENCE_ROOT = Path(os.environ.get("OSINT_EVIDENCE_ROOT", str(DATA_DIR / "evidence"))).resolve()
 
 def _find_bin(name: str, fallback: str = "") -> str:
-    venv_candidate = Path(sys.executable).resolve().parent / name
+    venv_candidate = Path(sys.executable).parent / name
     if venv_candidate.is_file():
         return str(venv_candidate)
     found = shutil.which(name)
