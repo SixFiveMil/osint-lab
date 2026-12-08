@@ -1077,7 +1077,7 @@ async def person_email(req: EmailRequest) -> dict[str, Any]:
             return cached
 
     sha256_hash = hashlib.sha256(email.encode("utf-8")).hexdigest()
-    md5_hash = hashlib.md5(email.encode("utf-8")).hexdigest()
+    md5_hash = hashlib.md5(email.encode("utf-8"), usedforsecurity=False).hexdigest()
 
     async with httpx.AsyncClient(follow_redirects=True) as client:
         gravatar: dict[str, Any] = {"found": False}

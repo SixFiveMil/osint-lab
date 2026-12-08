@@ -64,10 +64,12 @@ jobs:
           fi
           echo "PASS: No unsafe DOM sinks in app/static/ui.html"
 
-      - name: Secret scan (Gitleaks)
-        uses: gitleaks/gitleaks-action@v2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Secret scan (Gitleaks CLI)
+        run: |
+          GITLEAKS_VERSION=8.24.2
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" -o /tmp/gitleaks.tar.gz
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          /tmp/gitleaks detect --source . --redact --verbose
 
   docker-build:
     name: Docker Compose & Image Build
