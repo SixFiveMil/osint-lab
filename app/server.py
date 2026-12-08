@@ -45,9 +45,21 @@ from phonenumbers import timezone as pn_timezone
 from pydantic import BaseModel, Field, field_validator
 
 try:
-    from .investigator import _extract_pivots, _render_dossier_markdown, _slugify
+    from .investigator import (
+        LOGIN_WALLED_PROFILE_HOSTS,
+        _extract_pivots,
+        _extract_pivots_from_profile,
+        _render_dossier_markdown,
+        _slugify,
+    )
 except ImportError:
-    from investigator import _extract_pivots, _render_dossier_markdown, _slugify
+    from investigator import (
+        LOGIN_WALLED_PROFILE_HOSTS,
+        _extract_pivots,
+        _extract_pivots_from_profile,
+        _render_dossier_markdown,
+        _slugify,
+    )
 
 _ENV_FILE = os.environ.get("OSINT_ENV_FILE", ".env")
 if Path(_ENV_FILE).is_file():
@@ -1683,6 +1695,7 @@ class InvestigateRequest(BaseModel):
     license_id: Optional[str] = Field(default=None, max_length=32)
     case_id: Optional[str] = Field(default=None, max_length=64)
     enable_wave2: bool = True
+    max_waves: int = Field(default=4, ge=1, le=5)
 
     @field_validator("company", "domain", "email", "username", "license_id", "case_id", mode="before")
     @classmethod
@@ -1694,6 +1707,83 @@ class InvestigateRequest(BaseModel):
             v = ", ".join(parts)
         s = str(v).strip()
         return s or None
+
+
+async def _fetch_public_profile_metadata(
+    client: httpx.AsyncClient,
+    site: str,
+    url: str,
+) -> dict[str, Any]:
+    """SSRF-guarded passive metadata extraction from a public social profile."""
+    try:
+        parsed = urlparse(url.strip())
+        host = (parsed.hostname or "").lower().lstrip("www.")
+        path_parts = [p for p in parsed.path.split("/") if p]
+    except Exception:
+        return {"found": False}
+
+    if not host:
+        return {"found": False}
+
+    # 1. Official GitHub Public API
+    if host == "github.com" and len(path_parts) == 1 and RE_HANDLE.match(path_parts[0]):
+        return await _fetch_github_user_profile(client, path_parts[0])
+
+    # 2. Official Bluesky Public AppView API (keyless)
+    if host == "bsky.app" and len(path_parts) >= 2 and path_parts[0] == "profile":
+        actor = path_parts[1].strip()
+        try:
+            data = await _http_get_json(
+                client,
+                "https://public.api.bsky.app/xrpc/app.bsky.actor.getProfile",
+                params={"actor": actor},
+                timeout=8.0,
+            )
+            if isinstance(data, dict) and data.get("handle"):
+                return {
+                    "found": True,
+                    "name": data.get("displayName") or "",
+                    "bio": data.get("description") or "",
+                    "blog": "",
+                    "links": [],
+                }
+        except Exception:
+            return {"found": False}
+
+    # 3. Skip login-walled / anti-bot social platforms
+    base_host = ".".join(host.split(".")[-2:]) if "." in host else host
+    if host in LOGIN_WALLED_PROFILE_HOSTS or base_host in LOGIN_WALLED_PROFILE_HOSTS:
+        return {"found": False}
+
+    # 4. SSRF-guarded bounded HTML meta/rel=me fetch for open public profile pages
+    try:
+        safe_url = validate_public_url(url)
+        code, raw, ctype = await _http_get_bounded(client, safe_url, max_bytes=256 * 1024, timeout=6.0)
+        if code >= 400 or "html" not in ctype.lower():
+            return {"found": False}
+        html_txt = raw.decode("utf-8", errors="replace")
+        og_title = re.search(
+            r'<meta[^>]+(?:property|name)=["\'](?:og:title|twitter:title)["\'][^>]+content=["\']([^"\']{1,160})["\']',
+            html_txt,
+            re.I,
+        )
+        og_desc = re.search(
+            r'<meta[^>]+(?:property|name)=["\'](?:og:description|description|twitter:description)["\'][^>]+content=["\']([^"\']{1,400})["\']',
+            html_txt,
+            re.I,
+        )
+        rel_me = re.findall(r'<a[^>]+rel=["\'][^"\']*\bme\b[^"\']*["\'][^>]+href=["\'](https?://[^"\']{4,200})["\']', html_txt, re.I)
+        if not (og_title or og_desc or rel_me):
+            return {"found": False}
+        return {
+            "found": True,
+            "name": og_title.group(1).strip() if og_title else "",
+            "bio": og_desc.group(1).strip() if og_desc else "",
+            "blog": "",
+            "links": rel_me[:8],
+        }
+    except Exception:
+        return {"found": False}
 
 
 @app.post("/investigate", dependencies=[Depends(require_bearer)])
@@ -1785,89 +1875,218 @@ async def run_investigation(req: InvestigateRequest) -> dict[str, Any]:
     if isinstance(w1.get("dre"), dict) and w1["dre"].get("ok"):
         dre_results.append(w1["dre"])
 
-    # --- WAVE 2: Feedback-loop pivoting on Wave 1 discoveries ---
-    pivot_log: list[str] = []
-    if req.enable_wave2:
-        pivots = _extract_pivots(
-            seed_name=name,
-            seed_company=company,
-            seed_domains={domain} if domain else set(),
-            seed_emails={email} if email else set(),
-            seed_handles=set(seed_usernames),
-            seed_dres={license_id} if license_id else set(),
-            web_hits=web_hits,
-            email_results=email_results,
-            domain_results=domain_results,
-            dre_results=dre_results,
-            re_handle=RE_HANDLE,
-            re_domain=RE_DOMAIN,
-            re_email=RE_EMAIL,
-        )
-        w2_coros = []
-        w2_meta: list[tuple[str, str]] = []
-
-        for h, why in pivots["handles"]:
-            pivot_log.append(f"Handle `@{h}` -> ran `osint_person_handles` ({why})")
-            w2_coros.append(_safe(person_handles(HandlesRequest(username=h, top_sites=100))))
-            w2_meta.append(("handle", h))
-            tools_run.append("osint_person_handles")
-        for d, why in pivots["domains"]:
-            pivot_log.append(f"Domain `{d}` -> ran `osint_domain_passive` ({why})")
-            w2_coros.append(_safe(domain_passive(DomainRequest(domain=d, use_subfinder=False))))
-            w2_meta.append(("domain", d))
-            tools_run.append("osint_domain_passive")
-        for em, why in pivots["emails"]:
-            pivot_log.append(f"Email `{em}` -> ran `osint_email_footprint` ({why})")
-            w2_coros.append(_safe(person_email(EmailRequest(email=em, run_holehe=True))))
-            w2_meta.append(("email", em))
-            tools_run.append("osint_email_footprint")
-        for lic, why in pivots["ca_dre"]:
-            pivot_log.append(f"CA DRE `#{lic}` -> ran `osint_ca_dre_lookup` ({why})")
-            w2_coros.append(_safe(ca_dre_lookup(CaDreRequest(license_id=lic))))
-            w2_meta.append(("dre", lic))
-            tools_run.append("osint_ca_dre_lookup")
-        for co, why in pivots["companies"]:
-            pivot_log.append(f"Entity `{co}` -> ran `osint_corporate_registry` ({why})")
-            w2_coros.append(_safe(corporate_registry(CorporateRegistryRequest(name=co))))
-            w2_meta.append(("corp", co))
-            tools_run.append("osint_corporate_registry")
-
-        if w2_coros:
-            w2_vals = await asyncio.gather(*w2_coros)
-            for (kind, _), val in zip(w2_meta, w2_vals):
-                if not isinstance(val, dict) or not val.get("ok"):
-                    continue
-                if kind == "handle":
-                    handle_results.append(val)
-                elif kind == "domain":
-                    domain_results.append(val)
-                elif kind == "email":
-                    email_results.append(val)
-                elif kind == "dre":
-                    dre_results.append(val)
-                elif kind == "corp":
-                    corp_results.append(val)
-
-    # --- WAVE 3: Persist verified entities/edges into SQLite graph & render v2.1 Dossier ---
+    # --- WAVES 2..N: Automated multi-wave convergence with social profile fetching & provenance ---
     root_type = "Company" if (not email and not username and company == name) else "Person"
+    pivot_log: list[str] = []
+    profile_enrichments: list[dict[str, Any]] = []
+    provenance_edges: list[GraphEdgeIn] = []
+
+    seen_handles: set[str] = {h.lower() for h in seed_usernames}
+    seen_domains: set[str] = {domain.lower()} if domain else set()
+    seen_emails: set[str] = {email.lower()} if email else set()
+    seen_dres: set[str] = {license_id} if license_id else set()
+    seen_companies: set[str] = {c.lower().rstrip(".,") for c in (name, company) if c}
+    fetched_profiles: set[str] = set()
+
+    # Track which entities already have a specific non-root parent edge
+    non_root_linked: set[tuple[str, str]] = set()
+
+    effective_max_waves = 1 if not req.enable_wave2 else max(2, min(req.max_waves, 5))
+    waves_run = 1
+
+    async with httpx.AsyncClient(follow_redirects=True) as client:
+        for wave in range(2, effective_max_waves + 1):
+            wave_handles: list[tuple[str, str, str, str, str]] = []  # (handle, why, parent_type, parent_val, rel)
+            wave_domains: list[tuple[str, str, str, str, str]] = []
+            wave_emails: list[tuple[str, str, str, str, str]] = []
+            wave_dres: list[tuple[str, str, str, str, str]] = []
+            wave_corps: list[tuple[str, str, str, str, str]] = []
+
+            # Step A: Fetch newly discovered public social profiles (GitHub, Bluesky, open HTML profiles)
+            candidate_profiles: list[tuple[str, str, str]] = []  # (owner_handle, site, url)
+            for hr in handle_results:
+                u = str(hr.get("username") or "").strip()
+                for p in (hr.get("claimed_profiles") or [])[:15]:
+                    site = str(p.get("site") or "").strip()
+                    purl = str(p.get("url") or "").strip()
+                    if site and purl and purl.lower() not in fetched_profiles:
+                        candidate_profiles.append((u, site, purl))
+
+            if candidate_profiles:
+                batch_profs = candidate_profiles[:8]
+                for _, _, purl in batch_profs:
+                    fetched_profiles.add(purl.lower())
+                prof_res = await asyncio.gather(
+                    *(_safe(_fetch_public_profile_metadata(client, site, purl)) for _, site, purl in batch_profs)
+                )
+                for (_, site, purl), pdata in zip(batch_profs, prof_res):
+                    if not isinstance(pdata, dict) or not pdata.get("found"):
+                        continue
+                    plabel = f"{site}: {purl}"
+                    profile_enrichments.append(
+                        {
+                            "profile": plabel,
+                            "name": pdata.get("name") or "",
+                            "blog": pdata.get("blog") or "",
+                            "bio": pdata.get("bio") or "",
+                        }
+                    )
+                    tools_run.append("osint_profile_fetch")
+                    extracted = _extract_pivots_from_profile(
+                        profile_label=plabel,
+                        profile_data=pdata,
+                        seen_handles=set(seen_handles),
+                        seen_domains=set(seen_domains),
+                        seen_emails=set(seen_emails),
+                        re_handle=RE_HANDLE,
+                        re_domain=RE_DOMAIN,
+                        re_email=RE_EMAIL,
+                    )
+                    for ptype, pval, rel, ctype, cval, why in extracted:
+                        if ctype == "Domain":
+                            d_low = cval.lower()
+                            provenance_edges.append(
+                                GraphEdgeIn(src_type=ptype, src_value=pval, dst_type="Domain", dst_value=d_low, relation=rel, source=f"wave{wave}_profile")
+                            )
+                            non_root_linked.add(("Domain", d_low))
+                            if d_low not in seen_domains:
+                                seen_domains.add(d_low)
+                                wave_domains.append((d_low, why, ptype, pval, rel))
+                        elif ctype == "Handle":
+                            h_low = cval.lower()
+                            provenance_edges.append(
+                                GraphEdgeIn(src_type=ptype, src_value=pval, dst_type="Handle", dst_value=f"@{cval}", relation=rel, source=f"wave{wave}_profile")
+                            )
+                            if h_low not in seen_handles:
+                                seen_handles.add(h_low)
+                                non_root_linked.add(("Handle", f"@{h_low}"))
+                                wave_handles.append((cval, why, ptype, pval, rel))
+                        elif ctype == "Email":
+                            e_low = cval.lower()
+                            provenance_edges.append(
+                                GraphEdgeIn(src_type=ptype, src_value=pval, dst_type="Email", dst_value=e_low, relation=rel, source=f"wave{wave}_profile")
+                            )
+                            non_root_linked.add(("Email", e_low))
+                            if e_low not in seen_emails:
+                                seen_emails.add(e_low)
+                                wave_emails.append((e_low, why, ptype, pval, rel))
+
+            # Step B: Extract pivots from web mentions, email footprints, domains, and DRE records
+            pivots = _extract_pivots(
+                seed_name=name,
+                seed_company=company,
+                seed_domains=seen_domains,
+                seed_emails=seen_emails,
+                seed_handles=seen_handles,
+                seed_dres=seen_dres,
+                web_hits=web_hits,
+                email_results=email_results,
+                domain_results=domain_results,
+                dre_results=dre_results,
+                re_handle=RE_HANDLE,
+                re_domain=RE_DOMAIN,
+                re_email=RE_EMAIL,
+            )
+            for h, why in pivots["handles"]:
+                if h.lower() not in seen_handles:
+                    seen_handles.add(h.lower())
+                    if why.startswith("Gravatar for "):
+                        em_src = why.replace("Gravatar for ", "").strip()
+                        provenance_edges.append(GraphEdgeIn(src_type="Email", src_value=em_src, dst_type="Handle", dst_value=f"@{h}", relation="gravatar_handle", source=f"wave{wave}_pivot"))
+                        non_root_linked.add(("Handle", f"@{h.lower()}"))
+                    elif why.startswith("GitHub email match for "):
+                        em_src = why.replace("GitHub email match for ", "").strip()
+                        provenance_edges.append(GraphEdgeIn(src_type="Email", src_value=em_src, dst_type="Handle", dst_value=f"@{h}", relation="github_email_handle", source=f"wave{wave}_pivot"))
+                        non_root_linked.add(("Handle", f"@{h.lower()}"))
+                    wave_handles.append((h, why, root_type, name, "web_discovered_handle"))
+            for d, why in pivots["domains"]:
+                if d.lower() not in seen_domains:
+                    seen_domains.add(d.lower())
+                    wave_domains.append((d.lower(), why, root_type, name, "web_discovered_domain"))
+            for em, why in pivots["emails"]:
+                if em.lower() not in seen_emails:
+                    seen_emails.add(em.lower())
+                    wave_emails.append((em.lower(), why, root_type, name, "web_discovered_email"))
+            for lic, why in pivots["ca_dre"]:
+                if lic not in seen_dres:
+                    seen_dres.add(lic)
+                    wave_dres.append((lic, why, root_type, name, "discovered_license"))
+            for co, why in pivots["companies"]:
+                if co.lower().rstrip(".,") not in seen_companies:
+                    seen_companies.add(co.lower().rstrip(".,"))
+                    wave_corps.append((co, why, root_type, name, "associated_entity"))
+
+            # Step C: Fixed-point convergence check — stop if no new pivots discovered
+            if not (wave_handles or wave_domains or wave_emails or wave_dres or wave_corps):
+                pivot_log.append(f"**Wave {wave}:** Converged (no new pivots discovered — stopping).")
+                break
+
+            waves_run = wave
+            w_coros = []
+            w_meta: list[tuple[str, str]] = []
+
+            for h, why, _, _, _ in wave_handles[:2]:
+                pivot_log.append(f"**Wave {wave}:** Handle `@{h}` -> ran `osint_person_handles` ({why})")
+                w_coros.append(_safe(person_handles(HandlesRequest(username=h, top_sites=100))))
+                w_meta.append(("handle", h))
+                tools_run.append("osint_person_handles")
+            for d, why, _, _, _ in wave_domains[:2]:
+                pivot_log.append(f"**Wave {wave}:** Domain `{d}` -> ran `osint_domain_passive` ({why})")
+                w_coros.append(_safe(domain_passive(DomainRequest(domain=d, use_subfinder=False))))
+                w_meta.append(("domain", d))
+                tools_run.append("osint_domain_passive")
+            for em, why, _, _, _ in wave_emails[:2]:
+                pivot_log.append(f"**Wave {wave}:** Email `{em}` -> ran `osint_email_footprint` ({why})")
+                w_coros.append(_safe(person_email(EmailRequest(email=em, run_holehe=True))))
+                w_meta.append(("email", em))
+                tools_run.append("osint_email_footprint")
+            for lic, why, _, _, _ in wave_dres[:2]:
+                pivot_log.append(f"**Wave {wave}:** CA DRE `#{lic}` -> ran `osint_ca_dre_lookup` ({why})")
+                w_coros.append(_safe(ca_dre_lookup(CaDreRequest(license_id=lic))))
+                w_meta.append(("dre", lic))
+                tools_run.append("osint_ca_dre_lookup")
+            for co, why, _, _, _ in wave_corps[:2]:
+                pivot_log.append(f"**Wave {wave}:** Entity `{co}` -> ran `osint_corporate_registry` ({why})")
+                w_coros.append(_safe(corporate_registry(CorporateRegistryRequest(name=co))))
+                w_meta.append(("corp", co))
+                tools_run.append("osint_corporate_registry")
+
+            if w_coros:
+                w_vals = await asyncio.gather(*w_coros)
+                for (kind, _), val in zip(w_meta, w_vals):
+                    if not isinstance(val, dict) or not val.get("ok"):
+                        continue
+                    if kind == "handle":
+                        handle_results.append(val)
+                    elif kind == "domain":
+                        domain_results.append(val)
+                    elif kind == "email":
+                        email_results.append(val)
+                    elif kind == "dre":
+                        dre_results.append(val)
+                    elif kind == "corp":
+                        corp_results.append(val)
+
+    # --- FINAL STAGE: Persist provenance graph into SQLite & render Deterministic Dossier ---
     g_entities: list[GraphEntityIn] = [GraphEntityIn(entity_type=root_type, value=name, source="seed")]
-    g_edges: list[GraphEdgeIn] = []
+    g_edges: list[GraphEdgeIn] = list(provenance_edges)
 
     if company and company.lower() != name.lower():
         g_entities.append(GraphEntityIn(entity_type="Company", value=company, source="seed"))
         g_edges.append(GraphEdgeIn(src_type=root_type, src_value=name, dst_type="Company", dst_value=company, relation="affiliated_with", source="seed"))
     for dr in domain_results:
         d = dr.get("domain", "")
-        if d:
+        if d and ("Domain", d.lower()) not in non_root_linked:
             g_edges.append(GraphEdgeIn(src_type=root_type, src_value=name, dst_type="Domain", dst_value=d, relation="domain", source="osint_domain_passive"))
     for er in email_results:
         em = er.get("email", "")
-        if em:
+        if em and ("Email", em.lower()) not in non_root_linked:
             g_edges.append(GraphEdgeIn(src_type=root_type, src_value=name, dst_type="Email", dst_value=em, relation="email", source="osint_email_footprint"))
     for hr in handle_results:
         u = hr.get("username", "")
         if u:
-            g_edges.append(GraphEdgeIn(src_type=root_type, src_value=name, dst_type="Handle", dst_value=f"@{u}", relation="handle", source="osint_person_handles"))
+            if ("Handle", f"@{u.lower()}") not in non_root_linked:
+                g_edges.append(GraphEdgeIn(src_type=root_type, src_value=name, dst_type="Handle", dst_value=f"@{u}", relation="handle", source="osint_person_handles"))
             for p in (hr.get("claimed_profiles") or [])[:15]:
                 site = str(p.get("site") or "").strip()
                 purl = str(p.get("url") or "").strip()
@@ -1915,6 +2134,8 @@ async def run_investigation(req: InvestigateRequest) -> dict[str, Any]:
         domain_results=domain_results,
         mermaid_graph=g_out.get("mermaid", "flowchart LR"),
         overlaps=g_out.get("cross_case_overlaps") or [],
+        waves_run=waves_run,
+        profile_enrichments=profile_enrichments,
     )
 
     with sqlite3.connect(CACHE_DB_PATH) as conn:
@@ -1928,7 +2149,7 @@ async def run_investigation(req: InvestigateRequest) -> dict[str, Any]:
                 wave_count = MAX(cases.wave_count, excluded.wave_count),
                 dossier_markdown = excluded.dossier_markdown
             """,
-            (case_id, target_title, now_iso, now_iso, 2 if req.enable_wave2 else 1, dossier_md),
+            (case_id, target_title, now_iso, now_iso, waves_run, dossier_md),
         )
         conn.commit()
 
@@ -1938,8 +2159,10 @@ async def run_investigation(req: InvestigateRequest) -> dict[str, Any]:
         "case_id": case_id,
         "filename": f"{today}_{slug}.md",
         "target": target_title,
+        "waves_run": waves_run,
         "tools_run": list(dict.fromkeys(tools_run)),
         "pivots_discovered": pivot_log,
+        "profile_enrichments_count": len(profile_enrichments),
         "counts": {
             "web_mentions": len(web_hits),
             "domains": len(domain_results),
