@@ -95,7 +95,10 @@ def _extract_pivots(
     seen_d = {d.lower() for d in seed_domains}
     seen_e = {e.lower() for e in seed_emails}
     seen_dre = set(seed_dres)
-    seen_c = {c.lower() for c in (seed_name, seed_company) if c}
+    def _norm_corp(s: str) -> str:
+        return re.sub(r"[\s.,]+", " ", s).strip().lower()
+
+    seen_c = {_norm_corp(c) for c in (seed_name, seed_company) if c}
 
     brand_tokens = {
         w.lower()
@@ -149,12 +152,14 @@ def _extract_pivots(
                 seen_e.add(em)
                 pivots["emails"].append((em, f"Public mention in {url[:60]}"))
 
-        # Associated LLC / Inc / Corp entities
-        for m in RE_ENTITY_CORP.finditer(blob):
-            corp = m.group(1).strip().rstrip(".")
-            if corp.lower() not in seen_c and len(corp) >= 5 and "zillow" not in corp.lower():
-                seen_c.add(corp.lower())
-                pivots["companies"].append((corp, f"Entity mention in {url[:60]}"))
+        # Associated LLC / Inc / Corp entities (scan title & snippet separately so titles don't glue onto snippets)
+        for text_chunk in (title, snippet):
+            for m in RE_ENTITY_CORP.finditer(text_chunk):
+                corp = m.group(1).strip().rstrip(".,")
+                norm = _norm_corp(corp)
+                if norm not in seen_c and len(corp) >= 5 and "zillow" not in norm:
+                    seen_c.add(norm)
+                    pivots["companies"].append((corp, f"Entity mention in {url[:60]}"))
 
     # 2. From email footprint results (Gravatar + GitHub)
     for er in email_results:

@@ -401,7 +401,11 @@ def _dns_lookup(domain: str) -> dict[str, list[str]]:
     for rtype in ("A", "AAAA", "MX", "NS", "TXT"):
         try:
             answers = resolver.resolve(domain, rtype)
-            out[rtype] = sorted({str(r).strip() for r in answers})[:25]
+            recs = {str(r).strip() for r in answers}
+            if rtype == "TXT":
+                out[rtype] = sorted(recs, key=lambda s: (0 if "v=spf1" in s.lower() else 1, s))[:25]
+            else:
+                out[rtype] = sorted(recs)[:25]
         except Exception:
             out[rtype] = []
     try:
@@ -981,6 +985,7 @@ async def person_handles(req: HandlesRequest) -> dict[str, Any]:
             str(req.top_sites),
             "--timeout",
             "8",
+            "--no-recursion",
             "--no-progressbar",
             "--no-color",
             "--folderoutput",
@@ -989,7 +994,8 @@ async def person_handles(req: HandlesRequest) -> dict[str, Any]:
             "simple",
         ]
         rc, _, _ = await _run_cli(cmd, timeout=65.0)
-        json_files = list(Path(tmpdir).glob("*.json"))
+        exact = Path(tmpdir) / f"report_{username}_simple.json"
+        json_files = [exact] if exact.is_file() else sorted(Path(tmpdir).glob("*.json"))
         if json_files:
             try:
                 raw = json.loads(json_files[0].read_text(encoding="utf-8", errors="replace"))
