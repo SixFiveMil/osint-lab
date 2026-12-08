@@ -1,0 +1,7 @@
+# Client-only Tor SOCKS5 proxy (no relay, no exit node)
+SocksPort 0.0.0.0:9050
+ORPort 0
+DirPort 0
+ExitRelay 0
+ExitPolicy reject *:*
+DataDirectory /tmp/tor-data

@@ -1,0 +1,195 @@
+"""Unit tests for osint-lab security guardrails, pivot extraction, and dossier rendering."""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+import pytest
+
+# Configure isolated temp data dir before importing app.server
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "app"))
+
+os.environ.setdefault("OSINT_LAB_TOKEN", "test-token-for-unit-tests")
+
+
+def test_ssrf_blocks_local_and_private_targets(tmp_path, monkeypatch):
+    monkeypatch.setenv("OSINT_DATA_DIR", str(tmp_path))
+    from app.server import validate_public_url
+
+    blocked_urls = [
+        "file:///etc/passwd",
+        "ftp://example.com/file.pdf",
+        "http://localhost/admin",
+        "http://127.0.0.1:8080/secret",
+        "http://192.168.1.1/",
+        "http://10.0.0.1/internal",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[::1]/",
+        "http://[::ffff:127.0.0.1]/",
+        "http://searxng.internal:8080/",
+        "http://printer.local/",
+    ]
+    for url in blocked_urls:
+        with pytest.raises(ValueError):
+            validate_public_url(url)
+
+
+def test_input_regexes_block_flag_injection_and_traversal():
+    from app.server import RE_CA_DRE, RE_CASE_SLUG, RE_DOMAIN, RE_EMAIL, RE_HANDLE
+
+    # Leading '-' flag injection must fail
+    assert not RE_HANDLE.match("-rf")
+    assert not RE_HANDLE.match("--version")
+    assert not RE_DOMAIN.match("-example.com")
+    assert not RE_CASE_SLUG.match("-case1")
+
+    # Path traversal must fail
+    assert not RE_CASE_SLUG.match("../etc/passwd")
+    assert not RE_CASE_SLUG.match("case/../../bad")
+
+    # Valid inputs pass
+    assert RE_HANDLE.match("jvance_sec")
+    assert RE_DOMAIN.match("acmecyberholdings.example")
+    assert RE_EMAIL.match("jordan@acmecyberholdings.example")
+    assert RE_CASE_SLUG.match("20261208_acme_case")
+    assert RE_CA_DRE.match("01987654")
+    assert not RE_CA_DRE.match("abc12345")
+
+
+def test_mermaid_label_sanitization():
+    from app.server import _mermaid_safe_label
+
+    raw = 'Evil"] --> n2["Injected\n%%comment; `backtick`'
+    cleaned = _mermaid_safe_label(raw)
+    for forbidden in ('"', "[", "]", ";", "`", "\n", "%%"):
+        assert forbidden not in cleaned
+
+
+def test_pivot_extraction_filters_generic_and_caps_results():
+    from app.investigator import _extract_pivots
+    from app.server import RE_DOMAIN, RE_EMAIL, RE_HANDLE
+
+    web_hits = [
+        {
+            "title": "Jordan Vance GitHub",
+            "url": "https://github.com/jvance-sec",
+            "snippet": "Contact jordan@acmecyberholdings.example or DRE #01987654 at Vance Advisory Group LLC.",
+        },
+        {
+            "title": "LinkedIn Generic Path",
+            "url": "https://www.linkedin.com/in/company",  # 'company' is in BAD_HANDLES
+            "snippet": "Visit https://linkedin.com and https://vanceadvisory.example/talks",
+        },
+        {
+            "title": "Custom Site",
+            "url": "https://vanceadvisory.example/about",
+            "snippet": "Founded by Jordan Vance.",
+        },
+    ]
+
+    pivots = _extract_pivots(
+        seed_name="Jordan Vance",
+        seed_company="Acme Cyber Holdings LLC",
+        seed_domains={"acmecyberholdings.example"},
+        seed_emails=set(),
+        seed_handles=set(),
+        seed_dres=set(),
+        web_hits=web_hits,
+        email_results=[],
+        domain_results=[],
+        dre_results=[],
+        re_handle=RE_HANDLE,
+        re_domain=RE_DOMAIN,
+        re_email=RE_EMAIL,
+    )
+
+    handles = [h for h, _ in pivots["handles"]]
+    domains = [d for d, _ in pivots["domains"]]
+    emails = [e for e, _ in pivots["emails"]]
+    dres = [r for r, _ in pivots["ca_dre"]]
+    companies = [c for c, _ in pivots["companies"]]
+
+    assert "jvance-sec" in handles
+    assert "company" not in handles
+    assert "vanceadvisory.example" in domains
+    assert "linkedin.com" not in domains
+    assert "github.com" not in domains
+    assert "acmecyberholdings.example" not in domains  # already seeded
+    assert "jordan@acmecyberholdings.example" in emails
+    assert "01987654" in dres
+    assert "Vance Advisory Group LLC" in companies
+
+
+def test_deterministic_dossier_rendering_includes_rfc7208_warning():
+    from app.investigator import _render_dossier_markdown
+
+    md = _render_dossier_markdown(
+        target_title="Jordan Vance (Acme Cyber Holdings LLC)",
+        case_id="20261208_test",
+        today="2026-12-08",
+        tools_run=["osint_dork_search", "osint_domain_passive"],
+        pivot_log=["Domain `vanceadvisory.example` -> ran `osint_domain_passive` (Web mention)"],
+        web_hits=[],
+        corp_results=[],
+        dre_results=[],
+        handle_results=[],
+        email_results=[],
+        domain_results=[
+            {
+                "domain": "vanceadvisory.example",
+                "rdap": {"events": {"registration": "2020-01-01"}, "nameservers": ["ns1.example.net"]},
+                "dns": {
+                    "A": ["198.51.100.88"],
+                    "MX": ["10 mx.vanceadvisory.example."],
+                    "TXT": [
+                        "v=spf1 include:_spf.google.com ~all",
+                        "v=spf1 include:spf.protection.outlook.com ~all",
+                    ],
+                    "DMARC": [],
+                },
+                "virustotal": {"configured": False},
+                "otx": {"configured": False},
+                "shodan_internetdb": [],
+                "subdomains": ["vanceadvisory.example"],
+                "wayback": {"snapshot_sample_count": 0},
+            }
+        ],
+        mermaid_graph='flowchart LR\n  n1["Person: Jordan Vance"]',
+        overlaps=[],
+    )
+
+    assert "## 1. Executive Summary & Pivot Trail" in md
+    assert "## 4. Infrastructure & Threat-Intel Matrix" in md
+    assert "RFC 7208 PermError" in md
+    assert "```mermaid" in md
+    assert "CT 206" not in md
+
+
+def test_fastapi_health_and_bearer_auth():
+    from fastapi.testclient import TestClient
+
+    from app.server import app
+
+    client = TestClient(app)
+
+    # /health is unauthenticated
+    r = client.get("/health")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["ok"] is True
+    assert "version" in body
+
+    # Operational endpoints require valid Bearer token
+    r_missing = client.post("/dork", json={"query": "example"})
+    assert r_missing.status_code == 401
+
+    r_wrong = client.post(
+        "/dork",
+        json={"query": "example"},
+        headers={"Authorization": "Bearer wrong-token"},
+    )
+    assert r_wrong.status_code == 403

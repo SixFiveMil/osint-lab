@@ -1,0 +1,89 @@
+services:
+  osint-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: osint-api
+    restart: unless-stopped
+    ports:
+      # Localhost-only by default — put behind Tailscale/VPN or a reverse proxy if remote access is needed
+      - "127.0.0.1:${OSINT_PORT:-8790}:8790"
+    environment:
+      OSINT_LAB_TOKEN: ${OSINT_LAB_TOKEN:?Set OSINT_LAB_TOKEN in .env}
+      SEARXNG_URL: http://searxng:8080
+      TOR_SOCKS_PROXY: ${TOR_SOCKS_PROXY:-socks5://tor:9050}
+      OSINT_DATA_DIR: /data
+      OSINT_CACHE_TTL: ${OSINT_CACHE_TTL:-86400}
+      OSINT_USER_AGENT: ${OSINT_USER_AGENT:-OSINT-Lab/2.2 (passive-public-research)}
+      COURTLISTENER_TOKEN: ${COURTLISTENER_TOKEN:-}
+      VT_API_KEY: ${VT_API_KEY:-}
+      OTX_API_KEY: ${OTX_API_KEY:-}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      URLSCAN_API_KEY: ${URLSCAN_API_KEY:-}
+    volumes:
+      - ./data:/data
+    depends_on:
+      searxng:
+        condition: service_started
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - osint-net
+
+  searxng:
+    image: searxng/searxng:latest
+    container_name: osint-searxng
+    restart: unless-stopped
+    # Not published to host by default; reachable internally by osint-api at http://searxng:8080
+    environment:
+      SEARXNG_SECRET: ${SEARXNG_SECRET:-change-me-generate-random-hex-secret}
+    volumes:
+      - ./searxng/settings.yml:/etc/searxng/settings.yml:ro
+    depends_on:
+      - valkey
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - osint-net
+
+  valkey:
+    image: valkey/valkey:8-alpine
+    container_name: osint-valkey
+    restart: unless-stopped
+    command: valkey-server --save "" --appendonly no
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - osint-net
+
+  # Optional: enable with `docker compose --profile tor up -d`
+  tor:
+    build:
+      context: ./tor
+      dockerfile: Dockerfile
+    container_name: osint-tor
+    profiles: ["tor"]
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - osint-net
+
+  # Optional: enable with `docker compose --profile spiderfoot up -d`
+  spiderfoot:
+    image: ghcr.io/smicallef/spiderfoot:latest
+    container_name: osint-spiderfoot
+    profiles: ["spiderfoot"]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${SPIDERFOOT_PORT:-5001}:5001"
+    volumes:
+      - ./data/spiderfoot:/var/lib/spiderfoot
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - osint-net
+
+networks:
+  osint-net:
+    driver: bridge

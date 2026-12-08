@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "osint-lab": {
+      "command": "python3",
+      "args": ["/absolute/path/to/osint-lab/mcp/osint_mcp_server.py"],
+      "env": {
+        "OSINT_API_URL": "http://127.0.0.1:8790",
+        "OSINT_LAB_TOKEN": "replace-with-your-OSINT_LAB_TOKEN"
+      }
+    }
+  }
+}

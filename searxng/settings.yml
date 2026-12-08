@@ -1,0 +1,14 @@
+use_default_settings: true
+
+server:
+  limiter: false
+  public_instance: false
+  image_proxy: true
+
+valkey:
+  url: valkey://valkey:6379/0
+
+search:
+  formats:
+    - html
+    - json

@@ -1,0 +1,30 @@
+# Secrets & environment
+.env
+.env.*
+!.env.example
+
+# Runtime data, SQLite cache/graph, and archived evidence
+data/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+evidence/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# OS & editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
