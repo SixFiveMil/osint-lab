@@ -369,3 +369,14 @@ def test_virtual_office_detection_and_ip_ssrf_guard():
     for et in ("Phone", "Address", "IP", "ASN", "Profile"):
         assert et in srv.VALID_ENTITY_TYPES
         assert et in srv.ALLOWED_ENTITY_TYPES
+
+    # Verify InvestigateRequest coerces list/int fields sent by LLMs without 422
+    inv = srv.InvestigateRequest(
+        name="Jordan Vance",
+        username=["jvance", "jvance-sec"],
+        email=["jordan@acmecyberholdings.example"],
+        license_id=1987654,
+    )
+    assert inv.username == "jvance, jvance-sec"
+    assert inv.email == "jordan@acmecyberholdings.example"
+    assert inv.license_id == "1987654"

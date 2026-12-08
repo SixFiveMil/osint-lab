@@ -42,7 +42,7 @@ from fastapi.responses import FileResponse
 from phonenumbers import carrier as pn_carrier
 from phonenumbers import geocoder as pn_geocoder
 from phonenumbers import timezone as pn_timezone
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 try:
     from .investigator import _extract_pivots, _render_dossier_markdown, _slugify
@@ -1675,14 +1675,25 @@ async def graph_get_case(case_id: str) -> dict[str, Any]:
 
 
 class InvestigateRequest(BaseModel):
-    name: str = Field(..., min_length=2, max_length=120)
-    company: Optional[str] = Field(default=None, max_length=120)
+    name: str = Field(..., min_length=1, max_length=160)
+    company: Optional[str] = Field(default=None, max_length=160)
     domain: Optional[str] = Field(default=None, max_length=253)
     email: Optional[str] = Field(default=None, max_length=254)
-    username: Optional[str] = Field(default=None, max_length=200)
-    license_id: Optional[str] = Field(default=None, max_length=9)
+    username: Optional[str] = Field(default=None, max_length=240)
+    license_id: Optional[str] = Field(default=None, max_length=32)
     case_id: Optional[str] = Field(default=None, max_length=64)
     enable_wave2: bool = True
+
+    @field_validator("company", "domain", "email", "username", "license_id", "case_id", mode="before")
+    @classmethod
+    def _coerce_llm_fields(cls, v: Any) -> Optional[str]:
+        if v is None:
+            return None
+        if isinstance(v, list):
+            parts = [str(x).strip() for x in v if x is not None and str(x).strip()]
+            v = ", ".join(parts)
+        s = str(v).strip()
+        return s or None
 
 
 @app.post("/investigate", dependencies=[Depends(require_bearer)])
