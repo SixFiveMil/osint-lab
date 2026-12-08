@@ -199,3 +199,84 @@ def test_fastapi_health_and_bearer_auth():
         headers={"Authorization": "Bearer wrong-token"},
     )
     assert r_wrong.status_code == 403
+
+
+def test_case_triage_workflow_mermaid_and_ui(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    import app.server as srv
+
+    monkeypatch.setattr(srv, "CACHE_DB_PATH", tmp_path / "triage_test.db")
+    monkeypatch.setattr(srv, "EVIDENCE_ROOT", tmp_path / "evidence")
+    srv._init_db()
+
+    client = TestClient(srv.app)
+    hdr = {"Authorization": f"Bearer {srv.OSINT_LAB_TOKEN}"}
+    cid = "triage_unit_case"
+
+    # 1. Seed graph entities
+    r = client.post(
+        "/graph/record",
+        headers=hdr,
+        json={
+            "case_id": cid,
+            "entities": [
+                {"entity_type": "Person", "value": "Jordan Vance", "source": "seed"},
+                {"entity_type": "Handle", "value": "@jvance-sec", "source": "osint_dork_search"},
+                {"entity_type": "Person", "value": "Wrong Person Collision", "source": "osint_dork_search"},
+            ],
+            "edges": [
+                {
+                    "src_type": "Person",
+                    "src_value": "Jordan Vance",
+                    "dst_type": "Handle",
+                    "dst_value": "@jvance-sec",
+                    "relation": "handle",
+                    "source": "osint_dork_search",
+                }
+            ],
+        },
+    )
+    assert r.status_code == 200
+
+    # 2. List cases & inspect detail
+    cases_r = client.get("/cases", headers=hdr)
+    assert cases_r.status_code == 200
+    assert any(c["case_id"] == cid for c in cases_r.json()["cases"])
+
+    detail = client.get(f"/case/{cid}", headers=hdr).json()
+    ents = {e["value"]: e["id"] for e in detail["entities"]}
+
+    # 3. Triage: confirm real handle, reject collision, inject manual confirmed email
+    tr = client.post(
+        f"/case/{cid}/triage",
+        headers=hdr,
+        json={
+            "updates": [
+                {"entity_id": ents["@jvance-sec"], "status": "confirmed", "analyst_notes": "Matches GitHub bio"},
+                {"entity_id": ents["Wrong Person Collision"], "status": "rejected", "analyst_notes": "Different individual"},
+            ],
+            "add_entities": [
+                {
+                    "entity_type": "Email",
+                    "value": "jordan@acmecyberholdings.example",
+                    "status": "confirmed",
+                    "notes": "Known work email",
+                }
+            ],
+        },
+    )
+    assert tr.status_code == 200
+    tcase = tr.json()["case"]
+    assert tcase["counts"]["confirmed"] == 2
+    assert tcase["counts"]["rejected"] == 1
+    assert "Wrong Person Collision" not in tcase["mermaid"]
+    assert "jordan@acmecyberholdings.example" in tcase["mermaid"]
+    assert "class " in tcase["mermaid"]
+
+    # 4. Verify /ui serves XSS-safe HTML
+    ui_r = client.get("/ui")
+    assert ui_r.status_code == 200
+    assert "osint-lab" in ui_r.text
+    assert "innerHTML" not in ui_r.text
+    assert "document.write(" not in ui_r.text

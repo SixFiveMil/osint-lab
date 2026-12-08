@@ -1,0 +1,103 @@
+name: CI Validation & Security Checks
+
+on:
+  push:
+    branches: ["main", "feat/**", "fix/**"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-test:
+    name: Lint & Unit Tests (Python 3.11)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install fastapi httpx dnspython pydantic python-dotenv PyYAML pytest ruff mcp
+
+      - name: Bytecode compile check
+        run: python -m py_compile app/server.py app/investigator.py app/sync_bbot_secrets.py mcp/osint_mcp_server.py tests/test_core.py
+
+      - name: Lint with Ruff (bug & error checks)
+        run: ruff check --select E9,F63,F7,F82 app/ mcp/ tests/
+
+      - name: Run pytest suite
+        run: pytest -v
+
+  security-scan:
+    name: Security & Secret Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Static security analysis (Bandit high severity)
+        run: |
+          pip install bandit
+          bandit -r app/ mcp/ -lll
+
+      - name: Verify Web UI has zero unsafe innerHTML / document.write sinks
+        run: |
+          if grep -nE 'innerHTML|outerHTML|document\.write\(' app/static/ui.html; then
+            echo "ERROR: Unsafe DOM sink found in app/static/ui.html — use textContent/createElement only."
+            exit 1
+          fi
+          echo "PASS: No unsafe DOM sinks in app/static/ui.html"
+
+      - name: Secret scan (Gitleaks)
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  docker-build:
+    name: Docker Compose & Image Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate docker-compose.yml syntax
+        run: docker compose --env-file .env.example config --quiet
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build osint-api image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: false
+          load: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build optional tor image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./tor
+          file: ./tor/Dockerfile
+          push: false
+          load: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

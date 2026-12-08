@@ -37,6 +37,7 @@ import dns.resolver
 import httpx
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 try:
@@ -50,7 +51,7 @@ if Path(_ENV_FILE).is_file():
 else:
     load_dotenv()
 
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.3.0"
 OSINT_LAB_TOKEN = os.environ.get("OSINT_LAB_TOKEN", "").strip()
 COURTLISTENER_TOKEN = os.environ.get("COURTLISTENER_TOKEN", "").strip()
 OTX_API_KEY = os.environ.get("OTX_API_KEY", "").strip()
@@ -174,6 +175,28 @@ def _init_db() -> None:
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS cases (
+                case_id TEXT PRIMARY KEY,
+                target_title TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                wave_count INTEGER NOT NULL DEFAULT 1,
+                dossier_markdown TEXT NOT NULL DEFAULT ''
+            )
+            """
+        )
+        # Idempotent schema migration for HITL triage fields on existing databases
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(graph_entities)").fetchall()}
+        if "status" not in cols:
+            conn.execute("ALTER TABLE graph_entities ADD COLUMN status TEXT NOT NULL DEFAULT 'unverified'")
+        if "analyst_notes" not in cols:
+            conn.execute("ALTER TABLE graph_entities ADD COLUMN analyst_notes TEXT NOT NULL DEFAULT ''")
+        if "deepened" not in cols:
+            conn.execute("ALTER TABLE graph_entities ADD COLUMN deepened INTEGER NOT NULL DEFAULT 0")
+        if "updated_at" not in cols:
+            conn.execute("ALTER TABLE graph_entities ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_ent_norm ON graph_entities(entity_type, norm_value)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_ent_case ON graph_entities(case_id)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_edge_case ON graph_edges(case_id)")
@@ -1558,7 +1581,10 @@ async def graph_get_case(case_id: str) -> dict[str, Any]:
 
     with sqlite3.connect(CACHE_DB_PATH) as conn:
         ents = conn.execute(
-            "SELECT id, entity_type, value, norm_value, source, notes, created_at FROM graph_entities WHERE case_id = ? LIMIT 200",
+            """
+            SELECT id, entity_type, value, norm_value, source, notes, created_at, status, analyst_notes, deepened
+            FROM graph_entities WHERE case_id = ? ORDER BY id ASC LIMIT 200
+            """,
             (cid,),
         ).fetchall()
         edges = conn.execute(
@@ -1566,11 +1592,13 @@ async def graph_get_case(case_id: str) -> dict[str, Any]:
             (cid,),
         ).fetchall()
 
-        # Cross-case overlap detection
+        # Cross-case overlap detection (exclude rejected false positives)
         overlaps = []
-        for _, etype, val, norm, _, _, _ in ents:
+        for _, etype, val, norm, _, _, _, st, _, _ in ents:
+            if st == "rejected":
+                continue
             others = conn.execute(
-                "SELECT DISTINCT case_id FROM graph_entities WHERE entity_type = ? AND norm_value = ? AND case_id != ? LIMIT 10",
+                "SELECT DISTINCT case_id FROM graph_entities WHERE entity_type = ? AND norm_value = ? AND case_id != ? AND status != 'rejected' LIMIT 10",
                 (etype, norm, cid),
             ).fetchall()
             if others:
@@ -1582,13 +1610,29 @@ async def graph_get_case(case_id: str) -> dict[str, Any]:
                     }
                 )
 
-    mermaid_lines = ["flowchart LR"]
-    for eid, etype, val, _, _, _, _ in ents:
+    rejected_ids = {e[0] for e in ents if e[7] == "rejected"}
+    confirmed_ids = [e[0] for e in ents if e[7] == "confirmed"]
+    unverified_ids = [e[0] for e in ents if e[7] == "unverified"]
+
+    mermaid_lines = [
+        "flowchart LR",
+        "    classDef confirmed fill:#14532d,stroke:#22c55e,color:#f0fdf4",
+        "    classDef unverified fill:#451a03,stroke:#f59e0b,color:#fffbeb",
+    ]
+    for eid, etype, val, _, _, _, _, st, _, _ in ents:
+        if st == "rejected":
+            continue
         label = _mermaid_safe_label(f"{etype}: {val}")
         mermaid_lines.append(f'    n_{eid}["{label}"]')
     for _, src_id, dst_id, rel, _, _ in edges:
+        if src_id in rejected_ids or dst_id in rejected_ids:
+            continue
         rlabel = _mermaid_safe_label(rel, max_len=40)
         mermaid_lines.append(f'    n_{src_id} -->|"{rlabel}"| n_{dst_id}')
+    if confirmed_ids:
+        mermaid_lines.append("    class " + ",".join(f"n_{i}" for i in confirmed_ids) + " confirmed")
+    if unverified_ids:
+        mermaid_lines.append("    class " + ",".join(f"n_{i}" for i in unverified_ids) + " unverified")
 
     return sanitize_value(
         {
@@ -1598,7 +1642,17 @@ async def graph_get_case(case_id: str) -> dict[str, Any]:
             "entities_count": len(ents),
             "edges_count": len(edges),
             "entities": [
-                {"id": e[0], "type": e[1], "value": e[2], "source": e[4], "notes": e[5], "created_at": e[6]}
+                {
+                    "id": e[0],
+                    "type": e[1],
+                    "value": e[2],
+                    "source": e[4],
+                    "notes": e[5],
+                    "created_at": e[6],
+                    "status": e[7],
+                    "analyst_notes": e[8],
+                    "deepened": bool(e[9]),
+                }
                 for e in ents
             ],
             "edges": [
@@ -1796,6 +1850,13 @@ async def run_investigation(req: InvestigateRequest) -> dict[str, Any]:
             g_edges.append(GraphEdgeIn(src_type=root_type, src_value=name, dst_type="Company", dst_value=en, relation="associated_entity", source="osint_corporate_registry"))
 
     await graph_record(GraphRecordRequest(case_id=case_id, entities=g_entities, edges=g_edges))
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with sqlite3.connect(CACHE_DB_PATH) as conn:
+        conn.execute(
+            "UPDATE graph_entities SET status = 'confirmed', updated_at = ? WHERE case_id = ? AND source = 'seed' AND status = 'unverified'",
+            (now_iso, case_id),
+        )
+        conn.commit()
     g_out = await graph_get_case(case_id)
     tools_run += ["osint_graph_record", "osint_case_graph"]
 
@@ -1814,6 +1875,21 @@ async def run_investigation(req: InvestigateRequest) -> dict[str, Any]:
         mermaid_graph=g_out.get("mermaid", "flowchart LR"),
         overlaps=g_out.get("cross_case_overlaps") or [],
     )
+
+    with sqlite3.connect(CACHE_DB_PATH) as conn:
+        conn.execute(
+            """
+            INSERT INTO cases (case_id, target_title, created_at, updated_at, wave_count, dossier_markdown)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(case_id) DO UPDATE SET
+                target_title = excluded.target_title,
+                updated_at = excluded.updated_at,
+                wave_count = MAX(cases.wave_count, excluded.wave_count),
+                dossier_markdown = excluded.dossier_markdown
+            """,
+            (case_id, target_title, now_iso, now_iso, 2 if req.enable_wave2 else 1, dossier_md),
+        )
+        conn.commit()
 
     return {
         "ok": True,
@@ -1835,3 +1911,489 @@ async def run_investigation(req: InvestigateRequest) -> dict[str, Any]:
         },
         "dossier_markdown": dossier_md,
     }
+
+
+# ---------------------------------------------------------------------------
+# HITL Case Triage & Deeper-Wave Workbench (v2.3)
+# ---------------------------------------------------------------------------
+VALID_TRIAGE_STATUSES = frozenset({"unverified", "confirmed", "rejected"})
+VALID_ENTITY_TYPES = frozenset({"Person", "Company", "Domain", "Email", "Handle", "License", "URL", "IP"})
+
+
+class TriageUpdateItem(BaseModel):
+    entity_id: int
+    status: Optional[str] = Field(default=None, max_length=16)
+    analyst_notes: Optional[str] = Field(default=None, max_length=500)
+
+
+class TriageAddEntityItem(BaseModel):
+    entity_type: str = Field(..., min_length=2, max_length=24)
+    value: str = Field(..., min_length=1, max_length=256)
+    status: str = Field(default="confirmed", max_length=16)
+    notes: str = Field(default="", max_length=500)
+    relation_to_root: str = Field(default="analyst_added", max_length=48)
+
+
+class CaseTriageRequest(BaseModel):
+    updates: list[TriageUpdateItem] = Field(default_factory=list, max_length=100)
+    add_entities: list[TriageAddEntityItem] = Field(default_factory=list, max_length=30)
+
+
+class CaseDeepenRequest(BaseModel):
+    run_subfinder: bool = True
+    run_bbot: bool = False
+    archive_urls: bool = False
+    maigret_top_sites: int = Field(default=250, ge=50, le=500)
+    include_already_deepened: bool = False
+
+
+async def _fetch_github_user_profile(client: httpx.AsyncClient, username: str) -> dict[str, Any]:
+    """Passive public GitHub profile & original-repo lookup for a confirmed handle."""
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": USER_AGENT}
+    if GITHUB_TOKEN:
+        headers["Authorization"] = f"Bearer {GITHUB_TOKEN}"
+    try:
+        prof = await _http_get_json(client, f"https://api.github.com/users/{username}", headers=headers, timeout=15.0)
+        if not isinstance(prof, dict) or not prof.get("login"):
+            return {"found": False}
+        repos_raw = await _http_get_json(
+            client,
+            f"https://api.github.com/users/{username}/repos?sort=updated&per_page=15",
+            headers=headers,
+            timeout=15.0,
+        )
+        orig_repos = []
+        if isinstance(repos_raw, list):
+            for r in repos_raw:
+                if isinstance(r, dict) and not r.get("fork"):
+                    orig_repos.append(
+                        {
+                            "name": str(r.get("name", ""))[:80],
+                            "language": r.get("language"),
+                            "description": str(r.get("description") or "")[:160],
+                            "url": str(r.get("html_url", ""))[:180],
+                        }
+                    )
+        return {
+            "found": True,
+            "login": prof.get("login"),
+            "name": prof.get("name"),
+            "bio": prof.get("bio"),
+            "blog": prof.get("blog"),
+            "company": prof.get("company"),
+            "location": prof.get("location"),
+            "twitter_username": prof.get("twitter_username"),
+            "public_repos": prof.get("public_repos", 0),
+            "original_repos": orig_repos[:10],
+        }
+    except Exception:
+        return {"found": False}
+
+
+@app.get("/cases", dependencies=[Depends(require_bearer)])
+async def list_cases() -> dict[str, Any]:
+    with sqlite3.connect(CACHE_DB_PATH) as conn:
+        meta_rows = {
+            r[0]: {
+                "case_id": r[0],
+                "target_title": r[1],
+                "created_at": r[2],
+                "updated_at": r[3],
+                "wave_count": r[4],
+            }
+            for r in conn.execute(
+                "SELECT case_id, target_title, created_at, updated_at, wave_count FROM cases ORDER BY updated_at DESC LIMIT 100"
+            ).fetchall()
+        }
+        agg_rows = conn.execute(
+            """
+            SELECT case_id,
+                   COUNT(*) AS total,
+                   SUM(CASE WHEN status = 'confirmed' THEN 1 ELSE 0 END) AS confirmed,
+                   SUM(CASE WHEN status = 'unverified' THEN 1 ELSE 0 END) AS unverified,
+                   SUM(CASE WHEN status = 'rejected' THEN 1 ELSE 0 END) AS rejected,
+                   MIN(created_at) AS first_seen
+            FROM graph_entities
+            GROUP BY case_id
+            ORDER BY MAX(id) DESC
+            LIMIT 100
+            """
+        ).fetchall()
+
+    items = []
+    seen: set[str] = set()
+    for cid, total, conf, unv, rej, first_seen in agg_rows:
+        seen.add(cid)
+        m = meta_rows.get(cid) or {}
+        items.append(
+            {
+                "case_id": cid,
+                "target_title": m.get("target_title") or cid,
+                "created_at": m.get("created_at") or first_seen,
+                "updated_at": m.get("updated_at") or first_seen,
+                "wave_count": m.get("wave_count", 1),
+                "counts": {
+                    "total": total or 0,
+                    "confirmed": conf or 0,
+                    "unverified": unv or 0,
+                    "rejected": rej or 0,
+                },
+            }
+        )
+    for cid, m in meta_rows.items():
+        if cid not in seen:
+            items.append({**m, "counts": {"total": 0, "confirmed": 0, "unverified": 0, "rejected": 0}})
+
+    return {"ok": True, "count": len(items), "cases": sanitize_value(items)}
+
+
+@app.get("/case/{case_id}", dependencies=[Depends(require_bearer)])
+async def get_case_detail(case_id: str) -> dict[str, Any]:
+    cid = case_id.strip()
+    if not RE_CASE_SLUG.match(cid):
+        raise HTTPException(status_code=400, detail="Invalid case_id.")
+
+    graph = await graph_get_case(cid)
+    with sqlite3.connect(CACHE_DB_PATH) as conn:
+        row = conn.execute(
+            "SELECT target_title, created_at, updated_at, wave_count, dossier_markdown FROM cases WHERE case_id = ?",
+            (cid,),
+        ).fetchone()
+
+    if not row and graph.get("entities_count", 0) == 0:
+        raise HTTPException(status_code=404, detail=f"Case '{cid}' not found.")
+
+    ents = graph.get("entities") or []
+    return {
+        "ok": True,
+        "untrusted_data_notice": UNTRUSTED_NOTICE,
+        "case_id": cid,
+        "target_title": row[0] if row else cid,
+        "created_at": row[1] if row else "",
+        "updated_at": row[2] if row else "",
+        "wave_count": row[3] if row else 1,
+        "counts": {
+            "total": len(ents),
+            "confirmed": sum(1 for e in ents if e.get("status") == "confirmed"),
+            "unverified": sum(1 for e in ents if e.get("status") == "unverified"),
+            "rejected": sum(1 for e in ents if e.get("status") == "rejected"),
+            "pending_deepen": sum(1 for e in ents if e.get("status") == "confirmed" and not e.get("deepened")),
+        },
+        "entities": ents,
+        "edges": graph.get("edges") or [],
+        "cross_case_overlaps": graph.get("cross_case_overlaps") or [],
+        "mermaid": graph.get("mermaid", "flowchart LR"),
+        "dossier_markdown": row[4] if row else "",
+    }
+
+
+@app.post("/case/{case_id}/triage", dependencies=[Depends(require_bearer)])
+async def triage_case(case_id: str, req: CaseTriageRequest) -> dict[str, Any]:
+    cid = case_id.strip()
+    if not RE_CASE_SLUG.match(cid):
+        raise HTTPException(status_code=400, detail="Invalid case_id.")
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    updated_count = 0
+    added_count = 0
+
+    with sqlite3.connect(CACHE_DB_PATH) as conn:
+        root_row = conn.execute(
+            "SELECT id FROM graph_entities WHERE case_id = ? ORDER BY id ASC LIMIT 1",
+            (cid,),
+        ).fetchone()
+        root_id = root_row[0] if root_row else None
+
+        for upd in req.updates:
+            if upd.status is not None and upd.status not in VALID_TRIAGE_STATUSES:
+                raise HTTPException(status_code=400, detail=f"Invalid status '{upd.status}'.")
+            if upd.status is not None and upd.analyst_notes is not None:
+                cur = conn.execute(
+                    "UPDATE graph_entities SET status = ?, analyst_notes = ?, updated_at = ? WHERE id = ? AND case_id = ?",
+                    (upd.status, RE_CTRL.sub("", upd.analyst_notes).strip()[:500], now_iso, upd.entity_id, cid),
+                )
+            elif upd.status is not None:
+                cur = conn.execute(
+                    "UPDATE graph_entities SET status = ?, updated_at = ? WHERE id = ? AND case_id = ?",
+                    (upd.status, now_iso, upd.entity_id, cid),
+                )
+            elif upd.analyst_notes is not None:
+                cur = conn.execute(
+                    "UPDATE graph_entities SET analyst_notes = ?, updated_at = ? WHERE id = ? AND case_id = ?",
+                    (RE_CTRL.sub("", upd.analyst_notes).strip()[:500], now_iso, upd.entity_id, cid),
+                )
+            else:
+                continue
+            updated_count += cur.rowcount
+
+        for add in req.add_entities:
+            etype = RE_CTRL.sub("", add.entity_type).strip()
+            if etype not in VALID_ENTITY_TYPES:
+                raise HTTPException(status_code=400, detail=f"Invalid entity_type '{etype}'.")
+            st = add.status if add.status in VALID_TRIAGE_STATUSES else "confirmed"
+            val = RE_CTRL.sub("", add.value).strip()[:256]
+            if not val:
+                continue
+            if etype == "Handle" and not val.startswith("@"):
+                val = f"@{val}"
+            norm = val.lower().strip()
+            notes_clean = RE_CTRL.sub("", add.notes).strip()[:500]
+            cur = conn.execute(
+                """
+                INSERT INTO graph_entities (case_id, entity_type, value, norm_value, source, notes, created_at, status, analyst_notes, deepened, updated_at)
+                VALUES (?, ?, ?, ?, 'analyst_manual', ?, ?, ?, ?, 0, ?)
+                ON CONFLICT(case_id, entity_type, norm_value) DO UPDATE SET
+                    status = excluded.status,
+                    analyst_notes = CASE WHEN excluded.analyst_notes != '' THEN excluded.analyst_notes ELSE graph_entities.analyst_notes END,
+                    updated_at = excluded.updated_at
+                """,
+                (cid, etype, val, norm, notes_clean, now_iso, st, notes_clean, now_iso),
+            )
+            added_count += 1
+            new_row = conn.execute(
+                "SELECT id FROM graph_entities WHERE case_id = ? AND entity_type = ? AND norm_value = ?",
+                (cid, etype, norm),
+            ).fetchone()
+            if new_row and root_id and new_row[0] != root_id:
+                rel = RE_CTRL.sub("", add.relation_to_root).strip()[:48] or "analyst_added"
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO graph_edges (case_id, src_entity_id, dst_entity_id, relation, source, created_at)
+                    VALUES (?, ?, ?, ?, 'analyst_manual', ?)
+                    """,
+                    (cid, root_id, new_row[0], rel, now_iso),
+                )
+
+        conn.execute(
+            "UPDATE cases SET updated_at = ? WHERE case_id = ?",
+            (now_iso, cid),
+        )
+        conn.commit()
+
+    detail = await get_case_detail(cid)
+    return {
+        "ok": True,
+        "case_id": cid,
+        "updated_entities": updated_count,
+        "added_entities": added_count,
+        "case": detail,
+    }
+
+
+@app.post("/case/{case_id}/deepen", dependencies=[Depends(require_bearer)])
+async def deepen_case(case_id: str, req: CaseDeepenRequest) -> dict[str, Any]:
+    cid = case_id.strip()
+    if not RE_CASE_SLUG.match(cid):
+        raise HTTPException(status_code=400, detail="Invalid case_id.")
+
+    with sqlite3.connect(CACHE_DB_PATH) as conn:
+        case_row = conn.execute(
+            "SELECT target_title, wave_count, dossier_markdown FROM cases WHERE case_id = ?",
+            (cid,),
+        ).fetchone()
+        all_ents = conn.execute(
+            "SELECT id, entity_type, value, norm_value, status, deepened FROM graph_entities WHERE case_id = ? ORDER BY id ASC",
+            (cid,),
+        ).fetchall()
+
+    if not all_ents:
+        raise HTTPException(status_code=404, detail=f"Case '{cid}' has no entities to deepen.")
+
+    root_id = all_ents[0][0]
+    rejected_norms = {(e[1], e[3]) for e in all_ents if e[4] == "rejected"}
+    targets = [
+        e for e in all_ents
+        if e[4] == "confirmed" and (req.include_already_deepened or not e[5])
+    ]
+
+    if not targets:
+        detail = await get_case_detail(cid)
+        return {
+            "ok": True,
+            "case_id": cid,
+            "deepened_count": 0,
+            "message": "No new confirmed entities pending a deeper pass. Confirm or add leads in triage first.",
+            "case": detail,
+        }
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    next_wave = (case_row[1] if case_row else 1) + 1
+    findings_md: list[str] = [
+        "",
+        f"## Wave {next_wave}: Analyst-Guided Deeper Pass ({now_iso[:10]})",
+        "> Triggered exclusively on analyst-confirmed entities (rejected false positives suppressed).",
+    ]
+    new_discoveries: list[tuple[str, str, str, str]] = []  # (type, value, relation, source)
+    processed_ids: list[int] = []
+
+    async with httpx.AsyncClient(follow_redirects=True) as client:
+        for eid, etype, val, _, _, _ in targets[:12]:
+            processed_ids.append(eid)
+            if etype == "Handle":
+                handle = val.lstrip("@").strip()
+                if not RE_HANDLE.match(handle):
+                    continue
+                gh = await _fetch_github_user_profile(client, handle)
+                if gh.get("found"):
+                    repos_str = ", ".join(r["name"] for r in (gh.get("original_repos") or [])[:6]) or "None"
+                    findings_md.append(
+                        f"- **GitHub Profile (`@{handle}`):** public_repos={gh.get('public_repos', 0)}, original_repos=`{repos_str}`, bio=`{str(gh.get('bio') or 'N/A')[:120]}`"
+                    )
+                    blog = str(gh.get("blog") or "").strip()
+                    if blog:
+                        host = (urlparse(blog if "://" in blog else f"https://{blog}").hostname or "").lower().lstrip("www.")
+                        if RE_DOMAIN.match(host):
+                            new_discoveries.append(("Domain", host, "github_blog", f"github:{handle}"))
+                    tw = str(gh.get("twitter_username") or "").strip().lstrip("@")
+                    if tw and RE_HANDLE.match(tw) and tw.lower() != handle.lower():
+                        new_discoveries.append(("Handle", f"@{tw}", "github_twitter", f"github:{handle}"))
+                try:
+                    mh = await person_handles(HandlesRequest(username=handle, top_sites=req.maigret_top_sites))
+                    findings_md.append(
+                        f"- **Expanded Maigret (`@{handle}`, top {req.maigret_top_sites}):** {mh.get('claimed_count', 0)} claimed hit(s) (unverified until corroborated)."
+                    )
+                except Exception:
+                    pass
+
+            elif etype == "Domain":
+                dom = val.lower().strip().rstrip(".")
+                if not RE_DOMAIN.match(dom):
+                    continue
+                try:
+                    dr = await domain_passive(DomainRequest(domain=dom, use_subfinder=req.run_subfinder, skip_cache=req.run_subfinder))
+                    findings_md.append(
+                        f"- **Deep Domain (`{dom}`):** subdomains={dr.get('subdomains_count', 0)}, A=`{', '.join((dr.get('dns') or {}).get('A') or []) or 'None'}`"
+                    )
+                except Exception:
+                    pass
+                if req.run_bbot:
+                    try:
+                        bb = await bbot_passive(BbotRequest(domain=dom, timeout_seconds=90))
+                        findings_md.append(
+                            f"- **BBOT Passive (`{dom}`):** {bb.get('events_count', 0)} event(s) collected."
+                        )
+                    except Exception:
+                        pass
+
+            elif etype == "Email":
+                em = val.lower().strip()
+                if not RE_EMAIL.match(em):
+                    continue
+                try:
+                    er = await person_email(EmailRequest(email=em, run_holehe=True))
+                    grav = er.get("gravatar") or {}
+                    holehe = er.get("holehe_registered_sites") or []
+                    findings_md.append(
+                        f"- **Deep Email (`{em}`):** Gravatar={'Found' if grav.get('found') else 'None'}, Holehe={', '.join(holehe[:10]) or 'None'}"
+                    )
+                    if grav.get("preferredUsername") and RE_HANDLE.match(str(grav["preferredUsername"])):
+                        new_discoveries.append(("Handle", f"@{grav['preferredUsername']}", "gravatar_handle", f"email:{em}"))
+                except Exception:
+                    pass
+
+            elif etype == "Company":
+                try:
+                    cr = await corporate_registry(CorporateRegistryRequest(name=val))
+                    leis = cr.get("gleif_lei") or []
+                    secs = cr.get("sec_edgar") or []
+                    cl = cr.get("courtlistener") or {}
+                    findings_md.append(
+                        f"- **Deep Corporate (`{val}`):** GLEIF={len(leis)}, SEC={len(secs)}, CourtListener={cl.get('count', 0) if cl.get('configured') else 'N/A'}"
+                    )
+                except Exception:
+                    pass
+
+            elif etype == "License":
+                m_lic = re.search(r"(\d{6,9})", val)
+                if m_lic:
+                    try:
+                        dre = await ca_dre_lookup(CaDreRequest(license_id=m_lic.group(1)))
+                        findings_md.append(
+                            f"- **CA DRE (`#{m_lic.group(1)}`):** {dre.get('name') or 'Not found'} — {dre.get('status') or 'N/A'}"
+                        )
+                    except Exception:
+                        pass
+
+            elif etype == "URL":
+                low_url = val.lower()
+                if any(low_url.endswith(ext) for ext in (".pdf", ".docx", ".png", ".jpg", ".jpeg")):
+                    try:
+                        meta = await doc_metadata(DocMetadataRequest(url=val))
+                        author = (meta.get("metadata") or {}).get("Author") or (meta.get("metadata") or {}).get("Creator") or "N/A"
+                        findings_md.append(f"- **Document Metadata (`{val[:80]}`):** Author/Creator=`{author}`")
+                    except Exception:
+                        pass
+                if req.archive_urls:
+                    try:
+                        arch = await evidence_archive(ArchiveRequest(url=val, case_id=cid))
+                        findings_md.append(
+                            f"- **Archived Evidence (`{val[:80]}`):** SHA-256=`{arch.get('sha256', '')[:16]}...`"
+                        )
+                    except Exception:
+                        pass
+
+    added_new = 0
+    with sqlite3.connect(CACHE_DB_PATH) as conn:
+        for pid in processed_ids:
+            conn.execute(
+                "UPDATE graph_entities SET deepened = 1, updated_at = ? WHERE id = ? AND case_id = ?",
+                (now_iso, pid, cid),
+            )
+        for dtype, dval, drel, dsrc in new_discoveries:
+            dnorm = dval.lower().strip()
+            if (dtype, dnorm) in rejected_norms:
+                continue
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO graph_entities (case_id, entity_type, value, norm_value, source, notes, created_at, status, analyst_notes, deepened, updated_at)
+                VALUES (?, ?, ?, ?, ?, '', ?, 'unverified', '', 0, ?)
+                """,
+                (cid, dtype, dval, dnorm, dsrc[:120], now_iso, now_iso),
+            )
+            if cur.rowcount > 0:
+                added_new += 1
+                new_id = conn.execute(
+                    "SELECT id FROM graph_entities WHERE case_id = ? AND entity_type = ? AND norm_value = ?",
+                    (cid, dtype, dnorm),
+                ).fetchone()[0]
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO graph_edges (case_id, src_entity_id, dst_entity_id, relation, source, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (cid, root_id, new_id, drel[:48], dsrc[:120], now_iso),
+                )
+
+        updated_dossier = ((case_row[2] if case_row else "") + "\n" + "\n".join(findings_md)).strip() + "\n"
+        conn.execute(
+            """
+            INSERT INTO cases (case_id, target_title, created_at, updated_at, wave_count, dossier_markdown)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(case_id) DO UPDATE SET
+                updated_at = excluded.updated_at,
+                wave_count = excluded.wave_count,
+                dossier_markdown = excluded.dossier_markdown
+            """,
+            (cid, case_row[0] if case_row else cid, now_iso, now_iso, next_wave, updated_dossier),
+        )
+        conn.commit()
+
+    detail = await get_case_detail(cid)
+    return {
+        "ok": True,
+        "untrusted_data_notice": UNTRUSTED_NOTICE,
+        "case_id": cid,
+        "wave": next_wave,
+        "deepened_count": len(processed_ids),
+        "new_unverified_entities": added_new,
+        "findings_markdown": "\n".join(findings_md),
+        "case": detail,
+    }
+
+
+@app.get("/ui", include_in_schema=False)
+async def triage_ui() -> FileResponse:
+    ui_path = Path(__file__).resolve().parent / "static" / "ui.html"
+    if not ui_path.is_file():
+        raise HTTPException(status_code=404, detail="Triage UI asset not found.")
+    return FileResponse(ui_path, media_type="text/html; charset=utf-8")

@@ -1,0 +1,521 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>osint-lab — Case Triage Workbench</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --panel-2: #0b1220;
+      --border: #334155;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --green: #22c55e;
+      --amber: #f59e0b;
+      --red: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      display: grid;
+      grid-template-columns: 290px 1fr;
+      min-height: 100vh;
+    }
+    aside {
+      background: var(--panel-2);
+      border-right: 1px solid var(--border);
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    main {
+      padding: 20px 24px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+    h1 { font-size: 1.15rem; margin: 0; color: var(--accent); }
+    h2 { font-size: 1rem; margin: 0 0 10px 0; }
+    h3 { font-size: 0.9rem; margin: 0 0 8px 0; color: var(--muted); }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 16px;
+    }
+    label { display: block; font-size: 0.78rem; color: var(--muted); margin-bottom: 4px; }
+    input, select, textarea {
+      width: 100%;
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 9px;
+      font-size: 0.85rem;
+    }
+    button {
+      background: var(--accent);
+      color: #0f172a;
+      border: none;
+      border-radius: 6px;
+      padding: 7px 12px;
+      font-weight: 600;
+      font-size: 0.82rem;
+      cursor: pointer;
+    }
+    button:hover { opacity: 0.9; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    button.secondary { background: var(--panel-2); color: var(--text); border: 1px solid var(--border); }
+    button.confirm { background: #14532d; color: #dcfce7; border: 1px solid var(--green); }
+    button.reject { background: #450a0a; color: #fee2e2; border: 1px solid var(--red); }
+    button.reset { background: #451a03; color: #fef3c7; border: 1px solid var(--amber); }
+    .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    .case-item {
+      padding: 9px 10px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      cursor: pointer;
+      background: var(--panel);
+      margin-bottom: 8px;
+    }
+    .case-item.active { border-color: var(--accent); }
+    .case-title { font-weight: 600; font-size: 0.86rem; word-break: break-word; }
+    .case-meta { font-size: 0.74rem; color: var(--muted); margin-top: 3px; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.84rem; }
+    th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+    th { color: var(--muted); font-size: 0.76rem; text-transform: uppercase; letter-spacing: 0.04em; }
+    .badge {
+      display: inline-block;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-size: 0.72rem;
+      font-weight: 600;
+    }
+    .badge.confirmed { background: #14532d; color: #86efac; }
+    .badge.unverified { background: #451a03; color: #fde68a; }
+    .badge.rejected { background: #450a0a; color: #fca5a5; }
+    .badge.deepened { background: #0c4a6e; color: #7dd3fc; margin-left: 4px; }
+    pre {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      overflow-x: auto;
+      font-size: 0.8rem;
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 360px;
+    }
+    .status-bar {
+      font-size: 0.82rem;
+      color: var(--accent);
+      min-height: 1.2em;
+    }
+    .checkbox-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 0.82rem;
+      color: var(--text);
+      margin: 0;
+    }
+    .checkbox-label input { width: auto; }
+  </style>
+</head>
+<body>
+  <aside>
+    <div>
+      <h1>osint-lab v2.3</h1>
+      <div class="case-meta">Passive HITL Triage Workbench</div>
+    </div>
+
+    <div class="card">
+      <label for="tokenInput">Bearer Token (sessionStorage only)</label>
+      <input id="tokenInput" type="password" placeholder="Paste OSINT_LAB_TOKEN" />
+      <div class="row" style="margin-top:8px;">
+        <button id="connectBtn">Connect</button>
+        <button id="refreshBtn" class="secondary">Refresh</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>New Investigation</h3>
+      <label for="newName">Target Name</label>
+      <input id="newName" placeholder="e.g. Example Corp or Jane Doe" />
+      <label for="newDomain" style="margin-top:6px;">Domain (optional)</label>
+      <input id="newDomain" placeholder="example.com" />
+      <label for="newHandle" style="margin-top:6px;">Handle (optional)</label>
+      <input id="newHandle" placeholder="username" />
+      <label for="newEmail" style="margin-top:6px;">Email (optional)</label>
+      <input id="newEmail" placeholder="name@example.com" />
+      <button id="startInvBtn" style="margin-top:10px;width:100%;">Run Wave 1 + 2</button>
+    </div>
+
+    <div style="flex:1;overflow-y:auto;">
+      <h3>Cases</h3>
+      <div id="caseList"></div>
+    </div>
+  </aside>
+
+  <main>
+    <div id="statusBar" class="status-bar">Enter your OSINT_LAB_TOKEN and click Connect.</div>
+
+    <div id="caseView" style="display:none;flex-direction:column;gap:16px;">
+      <div class="card">
+        <div class="row" style="justify-content:space-between;">
+          <div>
+            <h2 id="caseTitle">Case</h2>
+            <div id="caseMeta" class="case-meta"></div>
+          </div>
+          <div class="row">
+            <label class="checkbox-label"><input type="checkbox" id="optSubfinder" checked /> Subfinder</label>
+            <label class="checkbox-label"><input type="checkbox" id="optBbot" /> BBOT Passive</label>
+            <label class="checkbox-label"><input type="checkbox" id="optArchive" /> Archive URLs</label>
+            <button id="deepenBtn">Run Deeper Pass</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Entity Triage Queue</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>Type</th>
+              <th>Value</th>
+              <th>Status</th>
+              <th>Source</th>
+              <th>Analyst Note</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody id="entityTableBody"></tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <h2>Add Manual Lead</h2>
+        <div class="grid-2">
+          <div>
+            <label for="addType">Entity Type</label>
+            <select id="addType">
+              <option value="Handle">Handle</option>
+              <option value="Domain">Domain</option>
+              <option value="Email">Email</option>
+              <option value="Company">Company</option>
+              <option value="Person">Person</option>
+              <option value="License">License (CA DRE)</option>
+              <option value="URL">URL</option>
+            </select>
+          </div>
+          <div>
+            <label for="addValue">Value</label>
+            <input id="addValue" placeholder="e.g. @handle, domain.com, user@example.com" />
+          </div>
+        </div>
+        <div class="row" style="margin-top:8px;">
+          <input id="addNote" placeholder="Optional analyst context / provenance note" style="flex:1;" />
+          <button id="addLeadBtn">Add as Confirmed</button>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+            <h2 style="margin:0;">Mermaid Entity Graph</h2>
+            <button id="copyMermaidBtn" class="secondary">Copy Mermaid</button>
+          </div>
+          <pre id="mermaidPre"></pre>
+        </div>
+        <div class="card">
+          <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+            <h2 style="margin:0;">Markdown Dossier</h2>
+            <div class="row">
+              <button id="copyDossierBtn" class="secondary">Copy MD</button>
+              <button id="dlDossierBtn" class="secondary">Download .md</button>
+            </div>
+          </div>
+          <pre id="dossierPre"></pre>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <script>
+    let currentCaseId = null;
+    let currentCaseData = null;
+
+    const statusBar = document.getElementById("statusBar");
+    const tokenInput = document.getElementById("tokenInput");
+    const caseListEl = document.getElementById("caseList");
+    const caseViewEl = document.getElementById("caseView");
+    const entityTbody = document.getElementById("entityTableBody");
+
+    const savedTok = sessionStorage.getItem("osint_lab_token");
+    if (savedTok) tokenInput.value = savedTok;
+
+    function setStatus(msg) {
+      statusBar.textContent = msg;
+    }
+
+    function getToken() {
+      return tokenInput.value.trim();
+    }
+
+    async function api(path, method = "GET", body = null) {
+      const tok = getToken();
+      if (!tok) throw new Error("Bearer token is required.");
+      const opts = {
+        method,
+        headers: {
+          "Authorization": "Bearer " + tok,
+          "Accept": "application/json",
+        },
+      };
+      if (body !== null) {
+        opts.headers["Content-Type"] = "application/json";
+        opts.body = JSON.stringify(body);
+      }
+      const resp = await fetch(path, opts);
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        throw new Error(data.detail || `HTTP ${resp.status}`);
+      }
+      return data;
+    }
+
+    async function loadCases() {
+      try {
+        setStatus("Loading cases...");
+        const data = await api("/cases");
+        caseListEl.textContent = "";
+        for (const c of data.cases || []) {
+          const item = document.createElement("div");
+          item.className = "case-item" + (c.case_id === currentCaseId ? " active" : "");
+          const title = document.createElement("div");
+          title.className = "case-title";
+          title.textContent = c.target_title || c.case_id;
+          const meta = document.createElement("div");
+          meta.className = "case-meta";
+          const cnt = c.counts || {};
+          meta.textContent = `Wave ${c.wave_count || 1} · ✓${cnt.confirmed || 0} ?${cnt.unverified || 0} ✕${cnt.rejected || 0}`;
+          item.appendChild(title);
+          item.appendChild(meta);
+          item.addEventListener("click", () => loadCaseDetail(c.case_id));
+          caseListEl.appendChild(item);
+        }
+        setStatus(`Connected — ${(data.cases || []).length} case(s) loaded.`);
+      } catch (err) {
+        setStatus("Error: " + err.message);
+      }
+    }
+
+    function renderCaseDetail(detail) {
+      currentCaseData = detail;
+      currentCaseId = detail.case_id;
+      caseViewEl.style.display = "flex";
+      document.getElementById("caseTitle").textContent = `${detail.target_title} (${detail.case_id})`;
+      const cnt = detail.counts || {};
+      document.getElementById("caseMeta").textContent =
+        `Waves: ${detail.wave_count} | Confirmed: ${cnt.confirmed} | Unverified: ${cnt.unverified} | Rejected: ${cnt.rejected} | Pending Deepen: ${cnt.pending_deepen}`;
+
+      entityTbody.textContent = "";
+      for (const ent of detail.entities || []) {
+        const tr = document.createElement("tr");
+
+        const tdType = document.createElement("td");
+        tdType.textContent = ent.type;
+
+        const tdVal = document.createElement("td");
+        tdVal.textContent = ent.value;
+
+        const tdStatus = document.createElement("td");
+        const badge = document.createElement("span");
+        badge.className = "badge " + (ent.status || "unverified");
+        badge.textContent = ent.status || "unverified";
+        tdStatus.appendChild(badge);
+        if (ent.deepened) {
+          const dBadge = document.createElement("span");
+          dBadge.className = "badge deepened";
+          dBadge.textContent = "deepened";
+          tdStatus.appendChild(dBadge);
+        }
+
+        const tdSrc = document.createElement("td");
+        tdSrc.textContent = ent.source || "";
+
+        const tdNote = document.createElement("td");
+        const noteInput = document.createElement("input");
+        noteInput.value = ent.analyst_notes || "";
+        noteInput.placeholder = "Add note...";
+        noteInput.addEventListener("change", () =>
+          triageEntity(ent.id, ent.status, noteInput.value)
+        );
+        tdNote.appendChild(noteInput);
+
+        const tdAct = document.createElement("td");
+        const row = document.createElement("div");
+        row.className = "row";
+
+        const btnC = document.createElement("button");
+        btnC.className = "confirm";
+        btnC.textContent = "Confirm";
+        btnC.addEventListener("click", () => triageEntity(ent.id, "confirmed", noteInput.value));
+
+        const btnR = document.createElement("button");
+        btnR.className = "reject";
+        btnR.textContent = "Reject";
+        btnR.addEventListener("click", () => triageEntity(ent.id, "rejected", noteInput.value));
+
+        const btnU = document.createElement("button");
+        btnU.className = "reset";
+        btnU.textContent = "Reset";
+        btnU.addEventListener("click", () => triageEntity(ent.id, "unverified", noteInput.value));
+
+        row.appendChild(btnC);
+        row.appendChild(btnR);
+        row.appendChild(btnU);
+        tdAct.appendChild(row);
+
+        tr.appendChild(tdType);
+        tr.appendChild(tdVal);
+        tr.appendChild(tdStatus);
+        tr.appendChild(tdSrc);
+        tr.appendChild(tdNote);
+        tr.appendChild(tdAct);
+        entityTbody.appendChild(tr);
+      }
+
+      document.getElementById("mermaidPre").textContent = detail.mermaid || "";
+      document.getElementById("dossierPre").textContent = detail.dossier_markdown || "(No dossier rendered yet)";
+    }
+
+    async function loadCaseDetail(caseId) {
+      try {
+        setStatus(`Loading case ${caseId}...`);
+        const detail = await api(`/case/${encodeURIComponent(caseId)}`);
+        renderCaseDetail(detail);
+        await loadCases();
+        setStatus(`Loaded case ${caseId}.`);
+      } catch (err) {
+        setStatus("Error: " + err.message);
+      }
+    }
+
+    async function triageEntity(entityId, status, analystNotes) {
+      if (!currentCaseId) return;
+      try {
+        setStatus(`Updating entity #${entityId} -> ${status}...`);
+        const resp = await api(`/case/${encodeURIComponent(currentCaseId)}/triage`, "POST", {
+          updates: [{ entity_id: entityId, status, analyst_notes: analystNotes }],
+        });
+        renderCaseDetail(resp.case);
+        setStatus(`Updated entity #${entityId} (${status}).`);
+      } catch (err) {
+        setStatus("Error: " + err.message);
+      }
+    }
+
+    document.getElementById("connectBtn").addEventListener("click", () => {
+      sessionStorage.setItem("osint_lab_token", getToken());
+      loadCases();
+    });
+    document.getElementById("refreshBtn").addEventListener("click", loadCases);
+
+    document.getElementById("startInvBtn").addEventListener("click", async () => {
+      const name = document.getElementById("newName").value.trim();
+      if (!name) return setStatus("Target Name is required.");
+      try {
+        setStatus(`Running Wave 1 + Wave 2 for "${name}" (this may take 20-60s)...`);
+        const resp = await api("/investigate", "POST", {
+          name,
+          domain: document.getElementById("newDomain").value.trim() || null,
+          username: document.getElementById("newHandle").value.trim() || null,
+          email: document.getElementById("newEmail").value.trim() || null,
+          enable_wave2: true,
+        });
+        await loadCaseDetail(resp.case_id);
+        setStatus(`Investigation complete: ${resp.case_id}.`);
+      } catch (err) {
+        setStatus("Error: " + err.message);
+      }
+    });
+
+    document.getElementById("addLeadBtn").addEventListener("click", async () => {
+      if (!currentCaseId) return;
+      const val = document.getElementById("addValue").value.trim();
+      if (!val) return setStatus("Enter a lead value first.");
+      try {
+        setStatus(`Adding manual lead ${val}...`);
+        const resp = await api(`/case/${encodeURIComponent(currentCaseId)}/triage`, "POST", {
+          add_entities: [{
+            entity_type: document.getElementById("addType").value,
+            value: val,
+            status: "confirmed",
+            notes: document.getElementById("addNote").value.trim(),
+          }],
+        });
+        document.getElementById("addValue").value = "";
+        document.getElementById("addNote").value = "";
+        renderCaseDetail(resp.case);
+        setStatus(`Added confirmed lead: ${val}.`);
+      } catch (err) {
+        setStatus("Error: " + err.message);
+      }
+    });
+
+    document.getElementById("deepenBtn").addEventListener("click", async () => {
+      if (!currentCaseId) return;
+      try {
+        setStatus("Running deeper passive pass on confirmed entities...");
+        const resp = await api(`/case/${encodeURIComponent(currentCaseId)}/deepen`, "POST", {
+          run_subfinder: document.getElementById("optSubfinder").checked,
+          run_bbot: document.getElementById("optBbot").checked,
+          archive_urls: document.getElementById("optArchive").checked,
+        });
+        renderCaseDetail(resp.case);
+        setStatus(
+          resp.message ||
+          `Wave ${resp.wave} complete: deepened ${resp.deepened_count} entity(s), found ${resp.new_unverified_entities} new lead(s).`
+        );
+      } catch (err) {
+        setStatus("Error: " + err.message);
+      }
+    });
+
+    document.getElementById("copyMermaidBtn").addEventListener("click", () => {
+      if (currentCaseData?.mermaid) {
+        navigator.clipboard.writeText(currentCaseData.mermaid);
+        setStatus("Copied Mermaid graph to clipboard.");
+      }
+    });
+
+    document.getElementById("copyDossierBtn").addEventListener("click", () => {
+      if (currentCaseData?.dossier_markdown) {
+        navigator.clipboard.writeText(currentCaseData.dossier_markdown);
+        setStatus("Copied Markdown dossier to clipboard.");
+      }
+    });
+
+    document.getElementById("dlDossierBtn").addEventListener("click", () => {
+      if (!currentCaseData?.dossier_markdown) return;
+      const blob = new Blob([currentCaseData.dossier_markdown], { type: "text/markdown" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${currentCaseId || "dossier"}.md`;
+      a.click();
+      URL.revokeObjectURL(url);
+    });
+  </script>
+</body>
+</html>
