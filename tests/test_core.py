@@ -85,6 +85,11 @@ def test_pivot_extraction_filters_generic_and_caps_results():
             "snippet": "Visit https://linkedin.com and https://vanceadvisory.example/talks",
         },
         {
+            "title": "Unrelated LinkedIn Result",
+            "url": "https://www.linkedin.com/in/random-stranger-999",
+            "snippet": "Some other person returned by a broad search query.",
+        },
+        {
             "title": "Custom Site",
             "url": "https://vanceadvisory.example/about",
             "snippet": "Founded by Jordan Vance.",
@@ -115,6 +120,7 @@ def test_pivot_extraction_filters_generic_and_caps_results():
 
     assert "jvance-sec" in handles
     assert "company" not in handles
+    assert "random-stranger-999" not in handles
     assert "vanceadvisory.example" in domains
     assert "linkedin.com" not in domains
     assert "github.com" not in domains

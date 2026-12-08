@@ -113,12 +113,19 @@ def _extract_pivots(
         snippet = str(hit.get("snippet", ""))
         blob = f"{title} {snippet}"
 
-        # Social handles from URLs
+        # Social handles from URLs (require target name/brand/handle token in URL or title to avoid unrelated search hits)
+        rel_ctx = f"{url} {title}".lower()
+        rel_tokens = brand_tokens | {h.lower() for h in seed_handles if len(h) >= 3}
         for pat in RE_SOCIAL_HANDLE:
             m = pat.search(url)
             if m:
                 h = m.group(1).strip()
-                if h.lower() not in BAD_HANDLES and h.lower() not in seen_h and re_handle.match(h):
+                if (
+                    h.lower() not in BAD_HANDLES
+                    and h.lower() not in seen_h
+                    and re_handle.match(h)
+                    and (not rel_tokens or any(tok in rel_ctx for tok in rel_tokens))
+                ):
                     seen_h.add(h.lower())
                     pivots["handles"].append((h, f"Social URL: {url[:80]}"))
 
