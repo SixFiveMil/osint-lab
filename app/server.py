@@ -1682,7 +1682,7 @@ async def graph_get_case(case_id: str) -> dict[str, Any]:
             "cross_case_overlaps": overlaps,
             "mermaid": "\n".join(mermaid_lines),
         },
-        max_str=4000,
+        max_str=20000,
     )
 
 

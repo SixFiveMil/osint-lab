@@ -60,7 +60,12 @@ LOGIN_WALLED_PROFILE_HOSTS = frozenset(
 )
 RE_URL_IN_TEXT = re.compile(r"https?://[A-Za-z0-9.-]+\.[A-Za-z]{2,15}(?:/[^\s\"'<>)\]]*)?", re.I)
 BAD_HANDLES = frozenset(
-    {"p", "reel", "reels", "explore", "stories", "watch", "channel", "c", "user", "users", "posts", "share", "intent", "search", "about", "team", "home", "login", "signup", "company", "in", "pub", "orgs", "topics", "features", "pricing"}
+    {
+        "p", "reel", "reels", "explore", "stories", "watch", "channel", "c", "user", "users",
+        "posts", "share", "intent", "search", "about", "team", "home", "login", "signup",
+        "company", "in", "pub", "orgs", "topics", "features", "pricing",
+        "profile", "profiles", "index", "default", "error", "unknown", "untitled", "account", "member",
+    }
 )
 RE_DRE_NUM = re.compile(r"\b(?:CA\s*)?(?:DRE|BRE)\s*#?:?\s*(0\d{7})\b", re.I)
 RE_EMAIL_TEXT = re.compile(r"\b([A-Za-z0-9][A-Za-z0-9._%+-]{1,40}@[A-Za-z0-9.-]+\.[A-Za-z]{2,15})\b")
